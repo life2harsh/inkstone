@@ -481,7 +481,7 @@ fn page(ui: Ui, home: Home) -> AnyView {
                                 "Write your first note"
                             </button>
                             <button class="secondary-btn" on:click=|_| {
-                                state().create.set(Some(Create { folder: true, parent: None }));
+                                state().create.set(Some(Create { folder: true, board: false, parent: None }));
                                 let driver = crate::ui::driver();
                                 driver.0.borrow_mut().sidebar_open = true;
                                 driver.render();

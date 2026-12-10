@@ -99,6 +99,13 @@ pub(crate) fn morph(
     let mut want = Vec::with_capacity(new.len());
     for (key, node) in keys(&new).into_iter().zip(new) {
         let chosen = match by_key.remove(&key) {
+            Some(current)
+                if current.has_attribute("data-canvas-host")
+                    && current.get_attribute("data-doc-id")
+                        == node.get_attribute("data-doc-id") =>
+            {
+                current
+            }
             Some(current) if keep == Some(&current) => {
                 sync_attributes(&current, &node);
                 current

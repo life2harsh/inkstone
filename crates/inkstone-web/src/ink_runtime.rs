@@ -33,6 +33,7 @@ pub struct InkRuntimeRegistry {
     handles: HashMap<BlockId, MountedInk>,
     /// The page ink layer. Unlike block runtimes it survives re-renders.
     pub page: Option<crate::page_surface::PageSurface>,
+    pub canvases: Vec<std::rc::Rc<std::cell::RefCell<crate::canvas::CanvasView>>>,
 }
 
 impl InkRuntimeRegistry {
