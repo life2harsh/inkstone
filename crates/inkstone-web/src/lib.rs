@@ -3773,19 +3773,15 @@ impl Driver {
                 }
                 None => VaultProtection::Private,
             };
+            let name = self
+                .0
+                .borrow_mut()
+                .first_vault_name
+                .take()
+                .unwrap_or_else(|| "My vault".into());
             workspaces.push(
-                self.new_vault(
-                    user,
-                    &vault_key,
-                    &workspace_db,
-                    self.0
-                        .borrow_mut()
-                        .first_vault_name
-                        .take()
-                        .unwrap_or_else(|| "My vault".into()),
-                    protection,
-                )
-                .await?,
+                self.new_vault(user, &vault_key, &workspace_db, name, protection)
+                    .await?,
             );
             self.0.borrow_mut().starter_note_pending = true;
         }

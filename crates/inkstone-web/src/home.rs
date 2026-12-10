@@ -465,6 +465,7 @@ fn page(ui: Ui, home: Home) -> AnyView {
                 </button>
             })}
         </header>
+        {crate::ui::vault_strip(ui)}
     };
     if home.notes.is_empty() && home.tag.is_none() {
         return view! {

@@ -291,6 +291,7 @@ kbd,
 .sidebar-toggle-btn,
 .toggle-inspector-btn,
 .explorer-new-btn,
+.vault-new-btn,
 .explorer-new-folder-btn,
 .asset-import-label,
 .settings-open-btn,
@@ -315,6 +316,7 @@ kbd,
 .sidebar-toggle-btn:hover,
 .toggle-inspector-btn:hover,
 .explorer-new-btn:hover,
+.vault-new-btn:hover,
 .explorer-new-folder-btn:hover,
 .asset-import-label:hover,
 .settings-open-btn:hover,
@@ -4513,8 +4515,25 @@ math {
 
 .vault-switcher-wrap {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   margin: 0 0 6px;
 }
+
+.vault-switcher-wrap > .vault-switcher { flex: 1 1 auto; min-width: 0; }
+.vault-new-btn { flex: none; }
+
+.home-vaults { display: flex; flex-wrap: wrap; gap: 8px; margin: -8px 0 22px; }
+.home-vault {
+  display: inline-flex; align-items: center; gap: 8px; max-width: 100%;
+  padding: 7px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--bg-elevated, transparent); color: inherit; cursor: pointer;
+}
+.home-vault:hover { background: var(--bg-hover); }
+.home-vault[aria-current="true"] { border-color: var(--accent); }
+.home-vault-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-vault-new { border-style: dashed; color: var(--text-secondary, inherit); }
 
 .vault-switcher {
   width: 100%;

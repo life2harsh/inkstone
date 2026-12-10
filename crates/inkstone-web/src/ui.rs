@@ -609,6 +609,11 @@ fn sidebar(ui: Ui) -> impl IntoView {
         >
             <div class="vault-switcher-wrap">
                 {move || switcher(ui)}
+                {move || ui.vault.with(|vault| vault.interactive).then(|| view! {
+                    <button type="button" class="vault-new-btn" data-vault-action="new" title="New vault" aria-label="New vault">
+                        {svg("plus", "icon")}
+                    </button>
+                })}
                 {move || ui.menu_open.get().then(|| vault_menu(ui))}
             </div>
             <button
@@ -678,6 +683,37 @@ fn switcher(ui: Ui) -> impl IntoView {
             </div>
         }
         .into_any()
+    }
+}
+
+pub(crate) fn vault_strip(ui: Ui) -> impl IntoView {
+    move || {
+        let vault = ui.vault.get();
+        vault.interactive.then(|| {
+            let items = vault.items.into_iter().map(|item| {
+                view! {
+                    <button
+                        type="button"
+                        class="home-vault"
+                        aria-current=item.current.then_some("true")
+                        data-vault-action="switch"
+                        data-workspace-id=item.id
+                    >
+                        {svg(item.icon, "icon")}
+                        <span class="home-vault-name">{item.name}</span>
+                    </button>
+                }
+            });
+            view! {
+                <nav class="home-vaults" aria-label="Your vaults">
+                    {items.collect_view()}
+                    <button type="button" class="home-vault home-vault-new" data-vault-action="new">
+                        {svg("plus", "icon")}
+                        <span>"New vault"</span>
+                    </button>
+                </nav>
+            }
+        })
     }
 }
 

@@ -1,0 +1,51 @@
+const { test, expect } = require('@playwright/test');
+const password = 'stranger correct horse battery staple';
+test.skip(!process.env.INKSTONE_LIVE_VAULTS, 'needs a live server with INKSTONE_SIGNUP=open');
+test.setTimeout(120_000);
+test('anyone can make a second vault from the UI', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  if (process.env.SETUP_URL) {
+    const owner = await page.context().browser().newPage();
+    await owner.goto(process.env.SETUP_URL);
+    await owner.locator('.owner-password').fill(password);
+    await owner.locator('.owner-password-confirmation').fill(password);
+    await owner.getByRole('button', { name: 'Continue' }).click();
+    await owner.locator('.recovery-confirmation').check();
+    const fin = owner.locator('.onboarding-finish-btn');
+    await ((await fin.count()) ? fin : owner.getByRole('button', { name: /Continue|Finish/ }).first()).click();
+    await expect(owner.locator('.explorer-new-btn')).toBeAttached({ timeout: 30_000 });
+    await owner.close();
+  }
+  await page.goto('/');
+  await page.locator('.auth-mode-btn').click();
+  await page.locator('.auth-email').fill(`v${Date.now()}@example.test`);
+  await page.locator('.auth-password').fill(password);
+  await page.locator('.auth-password-confirmation').fill(password);
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.locator('.recovery-confirmation').check();
+  await page.locator('.first-vault-name').fill('Personal');
+  const finish = page.locator('.onboarding-finish-btn');
+  await ((await finish.count()) ? finish : page.getByRole('button', { name: 'Continue' })).click();
+  await expect(page.locator('.page-surface')).toBeVisible({ timeout: 30_000 });
+  const sidebar = async () => {
+    const toggle = page.locator('.sidebar-toggle-btn');
+    if (await toggle.isVisible() && !/sidebar-open/.test(await page.locator('.app-container').getAttribute('class'))) await toggle.click();
+  };
+  await sidebar();
+  await expect(page.locator('.vault-new-btn')).toBeVisible();
+  await page.locator('.sidebar-home-btn').click();
+  await expect(page.locator('.home-vault', { hasText: 'Personal' })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath('home-vaults.png') });
+  await page.locator('.home-vault-new').click();
+  await page.locator('.new-vault-name').fill('Work');
+  await page.locator('.new-vault-create').click();
+  await expect(page.locator('.vault-name')).toHaveText('Work', { timeout: 20_000 });
+  await sidebar();
+  await page.locator('.sidebar-home-btn').click();
+  await expect(page.locator('.home-vault')).toHaveCount(3);
+  await page.locator('.home-vault', { hasText: 'Personal' }).click();
+  await expect(page.locator('.vault-name')).toHaveText('Personal', { timeout: 20_000 });
+  await page.screenshot({ path: test.info().outputPath('home-vaults-2.png') });
+  expect(errors).toEqual([]);
+});
