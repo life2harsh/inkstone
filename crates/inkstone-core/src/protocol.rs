@@ -287,6 +287,11 @@ pub struct LoginRequest {
     pub device_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuthConfigResponse {
+    pub open_signup: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthUserResponse {
     pub id: Uuid,

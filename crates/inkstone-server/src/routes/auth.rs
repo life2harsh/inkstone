@@ -4,9 +4,9 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use inkstone_core::protocol::{
-    AuthUserResponse, ConsumeEmailVerificationRequest, ConsumePasswordResetRequest,
-    GenericMessageResponse, InvitationRegisterRequest, LoginRequest, OwnerSetupRequest,
-    RegisterRequest, TokenRequest,
+    AuthConfigResponse, AuthUserResponse, ConsumeEmailVerificationRequest,
+    ConsumePasswordResetRequest, GenericMessageResponse, InvitationRegisterRequest, LoginRequest,
+    OwnerSetupRequest, RegisterRequest, TokenRequest,
 };
 use uuid::Uuid;
 
@@ -19,28 +19,57 @@ async fn register(
     Json(req): Json<InvitationRegisterRequest>,
 ) -> AppResult<(HeaderMap, Json<AuthUserResponse>)> {
     let invitation_hash = auth::validate_secret_token(&req.invitation_token, "invitation")?;
-    register_user(state, req.registration, invitation_hash).await
+    register_user(state, req.registration, Some(invitation_hash)).await
+}
+
+async fn signup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> AppResult<(HeaderMap, Json<AuthUserResponse>)> {
+    if !state.config.open_signup {
+        return Err(AppError::Forbidden(
+            "This Inkstone is invite-only. Ask its owner for an invitation.".into(),
+        ));
+    }
+    let email = auth::normalize_email(&req.email)?;
+    auth::record_rate_limit(
+        &state,
+        "signup",
+        &auth::client_key(&headers, &email),
+        5,
+        3600,
+    )
+    .await?;
+    register_user(state, req, None).await
+}
+
+async fn signup_config(State(state): State<AppState>) -> Json<AuthConfigResponse> {
+    Json(AuthConfigResponse {
+        open_signup: state.config.open_signup,
+    })
 }
 
 async fn register_user(
     state: AppState,
     req: RegisterRequest,
-    invitation_hash: Vec<u8>,
+    invitation_hash: Option<Vec<u8>>,
 ) -> AppResult<(HeaderMap, Json<AuthUserResponse>)> {
     let email = auth::normalize_email(&req.email)?;
     auth::validate_password(&req.password)?;
 
-    let eligible: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
+    let eligible: bool = invitation_hash.is_none()
+        || sqlx::query_scalar(
+            "SELECT EXISTS(
             SELECT 1 FROM invitations
             WHERE token_hash = $1 AND LOWER(invitee_email) = $2
               AND accepted = FALSE AND expires_at > NOW()
          )",
-    )
-    .bind(&invitation_hash)
-    .bind(&email)
-    .fetch_one(&state.db)
-    .await?;
+        )
+        .bind(&invitation_hash)
+        .bind(&email)
+        .fetch_one(&state.db)
+        .await?;
     if !eligible {
         return Err(AppError::Forbidden(
             "A valid invitation for this email address is required".into(),
@@ -63,20 +92,22 @@ async fn register_user(
             "Owner setup must be completed before registration".into(),
         ));
     }
-    let invitation_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM invitations
+    if let Some(invitation_hash) = &invitation_hash {
+        let invitation_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM invitations
          WHERE token_hash = $1 AND LOWER(invitee_email) = $2
            AND accepted = FALSE AND expires_at > NOW()
          FOR UPDATE",
-    )
-    .bind(&invitation_hash)
-    .bind(&email)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if invitation_id.is_none() {
-        return Err(AppError::Forbidden(
-            "A valid invitation for this email address is required".into(),
-        ));
+        )
+        .bind(invitation_hash)
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if invitation_id.is_none() {
+            return Err(AppError::Forbidden(
+                "A valid invitation for this email address is required".into(),
+            ));
+        }
     }
 
     let inserted = sqlx::query(
@@ -567,6 +598,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/auth/owner-setup", post(complete_owner_setup))
         .route("/api/auth/register", post(register))
+        .route("/api/auth/signup", post(signup))
+        .route("/api/auth/config", get(signup_config))
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))

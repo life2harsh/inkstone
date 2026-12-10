@@ -10,10 +10,8 @@ pub async fn setup() -> (String, PgPool) {
     (base_url, pool)
 }
 
-pub async fn setup_production() -> (String, PgPool) {
-    let pool = db::create_test_pool().await;
-    cleanup_tables(&pool).await;
-    let config = Config {
+pub fn production_config() -> Config {
+    Config {
         database_url: String::new(),
         host: "127.0.0.1".into(),
         port: 0,
@@ -27,11 +25,21 @@ pub async fn setup_production() -> (String, PgPool) {
         smtp_password: None,
         smtp_from_email: None,
         email_optional: false,
+        open_signup: false,
         allowed_origins: vec!["https://inkstone.test".into()],
         session_ttl_hours: 24,
         cookie_secure: true,
         log_level: "off".into(),
-    };
+    }
+}
+
+pub async fn setup_production() -> (String, PgPool) {
+    setup_production_with(production_config()).await
+}
+
+pub async fn setup_production_with(config: Config) -> (String, PgPool) {
+    let pool = db::create_test_pool().await;
+    cleanup_tables(&pool).await;
     let base_url = spawn_server_with_config(pool.clone(), config).await;
     (base_url, pool)
 }
@@ -39,26 +47,7 @@ pub async fn setup_production() -> (String, PgPool) {
 pub async fn setup_production_with_state() -> (String, PgPool, AppState) {
     let pool = db::create_test_pool().await;
     cleanup_tables(&pool).await;
-    let config = Config {
-        database_url: String::new(),
-        host: "127.0.0.1".into(),
-        port: 0,
-        dev_auth: false,
-        public_base_url: "https://inkstone.test".into(),
-        resend_api_key: None,
-        resend_from_email: None,
-        smtp_host: None,
-        smtp_port: None,
-        smtp_username: None,
-        smtp_password: None,
-        smtp_from_email: None,
-        email_optional: false,
-        allowed_origins: vec!["https://inkstone.test".into()],
-        session_ttl_hours: 24,
-        cookie_secure: true,
-        log_level: "off".into(),
-    };
-    let state = AppState::new(pool.clone(), config);
+    let state = AppState::new(pool.clone(), production_config());
     let base_url = spawn_server_with_state(state.clone()).await;
     (base_url, pool, state)
 }
@@ -98,6 +87,7 @@ async fn spawn_server(pool: PgPool) -> String {
         smtp_password: None,
         smtp_from_email: None,
         email_optional: false,
+        open_signup: false,
         allowed_origins: Vec::new(),
         session_ttl_hours: 24,
         cookie_secure: false,

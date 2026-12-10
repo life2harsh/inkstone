@@ -17,6 +17,7 @@ pub struct Config {
     /// Lets production run without an email provider. Invitation links are
     /// then returned to the inviter to share by hand.
     pub email_optional: bool,
+    pub open_signup: bool,
     pub allowed_origins: Vec<String>,
     pub session_ttl_hours: i64,
     pub cookie_secure: bool,
@@ -45,6 +46,7 @@ impl fmt::Debug for Config {
             )
             .field("smtp_from_email", &self.smtp_from_email)
             .field("email_optional", &self.email_optional)
+            .field("open_signup", &self.open_signup)
             .field("allowed_origins", &self.allowed_origins)
             .field("session_ttl_hours", &self.session_ttl_hours)
             .field("cookie_secure", &self.cookie_secure)
@@ -86,6 +88,11 @@ impl Config {
             smtp_password: optional_env("SMTP_PASSWORD")?,
             smtp_from_email: optional_env("SMTP_FROM_EMAIL")?,
             email_optional: parse_bool("EMAIL_OPTIONAL", false)?,
+            open_signup: match std::env::var("INKSTONE_SIGNUP").as_deref().map(str::trim) {
+                Err(_) | Ok("" | "invite") => false,
+                Ok("open") => true,
+                Ok(_) => return Err("INKSTONE_SIGNUP must be \"open\" or \"invite\"".into()),
+            },
             allowed_origins: std::env::var("ALLOWED_ORIGINS")
                 .unwrap_or_default()
                 .split(',')
@@ -242,6 +249,7 @@ mod tests {
             smtp_password: None,
             smtp_from_email: None,
             email_optional: false,
+            open_signup: false,
             allowed_origins: vec!["https://inkstone.example".into()],
             session_ttl_hours: 24,
             cookie_secure: true,

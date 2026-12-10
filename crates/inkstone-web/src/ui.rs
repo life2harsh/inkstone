@@ -166,6 +166,9 @@ pub(crate) struct Ui {
     pub show_resolved: RwSignal<bool>,
     pub zoom: RwSignal<f64>,
     pub view_open: RwSignal<bool>,
+    pub panes: RwSignal<crate::panes::Layout>,
+    pub narrow: RwSignal<bool>,
+    pub drop_zone: RwSignal<Option<(u32, crate::panes::Zone)>>,
 }
 
 impl Ui {
@@ -268,15 +271,27 @@ pub(crate) fn shell(root: &web_sys::Element) -> web_sys::HtmlElement {
                 root.append_child(&auth).expect("mount auth host");
                 let ui = state();
                 leptos::mount::mount_to(auth, move || crate::auth::view(ui)).forget();
-                leptos::mount::mount_to(app.clone(), move || {
+                let live: web_sys::HtmlElement = document()
+                    .create_element("div")
+                    .expect("live pane")
+                    .unchecked_into();
+                live.set_class_name("pane-live");
+                leptos::mount::mount_to(live.clone(), move || {
                     view! {
-                        {sidebar(ui)}
                         <div class="main-content">
                             {header(ui)}
                             {crate::home::view(ui)}
                             {crate::comments::layer(ui)}
                             <div class="page-host" style="display: contents"></div>
                         </div>
+                    }
+                })
+                .forget();
+                crate::panes::mount_live(live.clone());
+                leptos::mount::mount_to(app.clone(), move || {
+                    view! {
+                        {sidebar(ui)}
+                        {crate::panes::view(ui)}
                         {inspector(ui)}
                         {move || {
                             let open = ui.header.with(|header| header.sidebar_open)
@@ -290,7 +305,7 @@ pub(crate) fn shell(root: &web_sys::Element) -> web_sys::HtmlElement {
                     }
                 })
                 .forget();
-                if let Some(main) = app.query_selector(".main-content").ok().flatten() {
+                if let Some(main) = live.query_selector(".main-content").ok().flatten() {
                     let relayout = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(|| {
                         crate::zoom::measure_view();
                         driver().layout_page()
@@ -352,6 +367,23 @@ pub(crate) fn publish(driver: &Driver, inner: &DriverInner) {
             items,
         },
     );
+    if let Some(scope) = match (inner.local_mode, inner.workspace_id) {
+        (true, _) => Some("local".to_string()),
+        (false, Some(id)) => Some(id.to_string()),
+        _ => None,
+    } {
+        crate::panes::sync(
+            scope,
+            inner.selected_path.clone(),
+            |path| {
+                inner
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path.as_str() == path)
+            },
+            !inner.entries.is_empty(),
+        );
+    }
     put(ui.recent, inner.recent_notes.clone());
     put(ui.selected, inner.selected_path.clone());
     put(ui.entries, inner.entries.clone());
@@ -901,7 +933,13 @@ fn results(ui: Ui) -> impl IntoView {
         }
         let hits = ui.results.get();
         if hits.is_empty() {
-            return view! { <div class="search-no-results">"No matching notes"</div> }.into_any();
+            return view! {
+                <div class="search-no-results">
+                    <strong>{move || format!("Nothing matches “{}”", ui.query.get().trim())}</strong>
+                    <span>"Search looks through titles, text and tags. Try fewer words."</span>
+                </div>
+            }
+            .into_any();
         }
         let query = ui.query.get_untracked();
         hits.into_iter()

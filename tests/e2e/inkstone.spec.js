@@ -435,6 +435,7 @@ test('a phone keyboard opening does not close the focused field', async ({ page 
     contentType: 'application/json',
     body: JSON.stringify({ code: 401, error: 'Authentication required' })
   }));
+  await page.route('**/api/auth/config', route => route.fulfill({ json: { open_signup: false } }));
   await page.goto('/');
   const email = page.locator('.auth-email');
   await email.click();
@@ -455,6 +456,27 @@ test('creates, switches, and reopens notes', async ({ page }) => {
   await expect(page.locator('.page-rendered h1')).toHaveText('Alpha');
   await expect.poll(() => pageMarkdown(page)).toBe('# Alpha\n\nFirst note');
   assertClean();
+});
+
+test('notes open side by side in split panes that survive a reload', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium-desktop', 'phones collapse panes to tabs');
+  await createNote(page, 'Left.md', 'Left', 'Left body');
+  await createNote(page, 'Right.md', 'Right', 'Right body');
+  await page.locator('.pane-split-btn').click();
+  await expect(page.locator('.pane')).toHaveCount(2);
+  await openNote(page, 'Left.md', 'Left');
+  const panes = page.locator('.pane');
+  await expect(panes.nth(0).locator('.pane-tab[aria-selected="true"]')).toHaveAttribute('data-tab-path', 'Right.md');
+  await expect(panes.nth(1).locator('.pane-tab[aria-selected="true"]')).toHaveAttribute('data-tab-path', 'Left.md');
+  await panes.nth(0).locator('.pane-body').click({ position: { x: 40, y: 200 } });
+  await expect(panes.nth(0)).toHaveClass(/focused/);
+  await expect(page.locator('.breadcrumb')).toHaveText('Right.md');
+  await expect(panes.nth(1).locator('.pane-shot')).toBeAttached();
+  await page.reload();
+  await expect(page.locator('.pane')).toHaveCount(2);
+  await expect(page.locator('.breadcrumb')).toHaveText('Right.md');
+  await page.locator('.pane').nth(1).locator('.pane-tab-close').click();
+  await expect(page.locator('.pane')).toHaveCount(1);
 });
 
 test('home lists every note, filters them, gathers open tasks, and opens notes', async ({ page }) => {

@@ -37,6 +37,7 @@ mod page_history;
 mod page_morph;
 pub mod page_surface;
 mod page_touch;
+mod panes;
 mod pdf_pages;
 mod prefs;
 pub mod search;
@@ -65,8 +66,8 @@ use inkstone_core::doc_ops::DocumentOp;
 use inkstone_core::document::{BlockContent, InkstoneDocument};
 use inkstone_core::ids::{BlockId, DocId, UpdateId};
 use inkstone_core::protocol::{
-    ApproveInvitationKeyRequest, AssetChunkResponse, AssetResponse, AuthUserResponse,
-    ChangePasswordRequest, ClientWsMessage, ConsumeEmailVerificationRequest,
+    ApproveInvitationKeyRequest, AssetChunkResponse, AssetResponse, AuthConfigResponse,
+    AuthUserResponse, ChangePasswordRequest, ClientWsMessage, ConsumeEmailVerificationRequest,
     ConsumePasswordResetRequest, CreateAssetRequest, CreateDocRequest, CreateInvitationRequest,
     CreateInvitationResponse, CreateWorkspaceRequest, DeviceResponse, DocResponse,
     EncryptedUpdateResponse, GenericMessageResponse, InvitationKeyRequestResponse,
@@ -754,6 +755,10 @@ pub struct DriverInner {
     invite_url: Option<String>,
     invite_copy_status: Option<String>,
     pending_invite: Option<InviteFragment>,
+    open_signup: bool,
+    signup_mode: bool,
+    first_vault_name: Option<String>,
+    starter_note_pending: bool,
     needs_key_envelope: bool,
     remote_docs: HashSet<DocId>,
     active_workspace_ownership: HashMap<String, Option<DocId>>,
@@ -929,6 +934,10 @@ impl Driver {
                 invite_url: None,
                 invite_copy_status: None,
                 pending_invite: parse_invite_fragment(),
+                open_signup: false,
+                signup_mode: false,
+                first_vault_name: None,
+                starter_note_pending: false,
                 needs_key_envelope: false,
                 remote_docs: HashSet::new(),
                 active_workspace_ownership: HashMap::new(),
@@ -2989,37 +2998,24 @@ impl Driver {
             return;
         }
         if endpoint == "/api/auth/register" {
-            if let Err(message) = crypto::check_new_password(&password) {
-                self.0.borrow_mut().auth_error = Some(message);
+            let confirmation = document
+                .query_selector(".auth-password-confirmation")
+                .ok()
+                .flatten()
+                .and_then(|element| element.dyn_into::<web_sys::HtmlInputElement>().ok())
+                .map(|input| input.value());
+            let problem = crypto::check_new_password(&password).err().or_else(|| {
+                confirmation
+                    .is_some_and(|confirmation| confirmation != password)
+                    .then(|| "Passwords don't match".to_string())
+            });
+            if let Some(problem) = problem {
+                self.0.borrow_mut().auth_error = Some(problem);
                 self.render();
                 return;
             }
         }
-        if endpoint == "/api/auth/register" && self.0.borrow().recovery_key_display.is_none() {
-            let Ok(vault_key) = crypto::random_key() else {
-                self.0.borrow_mut().auth_error = Some("Secure randomness is unavailable".into());
-                self.render();
-                return;
-            };
-            let Ok(recovery_key) = crypto::random_key() else {
-                self.0.borrow_mut().auth_error = Some("Secure randomness is unavailable".into());
-                self.render();
-                return;
-            };
-            let mut inner = self.0.borrow_mut();
-            inner.account_vault_key = Some(vault_key);
-            inner.recovery_key_display = Some(crypto::recovery_key_to_string(&recovery_key));
-            inner.new_account_setup_pending = true;
-            inner.auth_error =
-                Some("Save your recovery key somewhere safe, then confirm below.".into());
-            drop(inner);
-            self.render();
-            return;
-        }
-        if endpoint == "/api/auth/register" && !recovery_confirmation_checked(&document) {
-            self.0.borrow_mut().auth_error =
-                Some("Confirm you've saved your recovery key first".into());
-            self.render();
+        if endpoint == "/api/auth/register" && self.recovery_step_pending(&document) {
             return;
         }
         let Some(device_id) = self.0.borrow().device_id else {
@@ -3064,20 +3060,27 @@ impl Driver {
                     )
                     .await
                 }
-                "/api/auth/register" => {
-                    let Some(invite) = pending_invite else {
-                        return;
-                    };
-                    api::json::<AuthUserResponse, _>(
-                        "POST",
-                        endpoint,
-                        Some(&InvitationRegisterRequest {
-                            registration,
-                            invitation_token: invite.token,
-                        }),
-                    )
-                    .await
-                }
+                "/api/auth/register" => match pending_invite {
+                    Some(invite) => {
+                        api::json::<AuthUserResponse, _>(
+                            "POST",
+                            endpoint,
+                            Some(&InvitationRegisterRequest {
+                                registration,
+                                invitation_token: invite.token,
+                            }),
+                        )
+                        .await
+                    }
+                    None => {
+                        api::json::<AuthUserResponse, _>(
+                            "POST",
+                            "/api/auth/signup",
+                            Some(&registration),
+                        )
+                        .await
+                    }
+                },
                 _ => return,
             };
             match result {
@@ -3331,6 +3334,53 @@ impl Driver {
         Ok(())
     }
 
+    fn recovery_step_pending(&self, document: &web_sys::Document) -> bool {
+        let problem = if self.0.borrow().recovery_key_display.is_none() {
+            let (Ok(vault_key), Ok(recovery_key)) = (crypto::random_key(), crypto::random_key())
+            else {
+                self.0.borrow_mut().auth_error = Some("Secure randomness is unavailable".into());
+                self.render();
+                return true;
+            };
+            let mut inner = self.0.borrow_mut();
+            inner.account_vault_key = Some(vault_key);
+            inner.recovery_key_display = Some(crypto::recovery_key_to_string(&recovery_key));
+            inner.new_account_setup_pending = true;
+            inner.pending_focus_key = Some("recovery-key".into());
+            None
+        } else if !recovery_confirmation_checked(document) {
+            Some("Tick the box once your recovery key is saved somewhere safe.".to_string())
+        } else {
+            self.0.borrow_mut().first_vault_name = document
+                .query_selector(".first-vault-name")
+                .ok()
+                .flatten()
+                .and_then(|element| element.dyn_into::<web_sys::HtmlInputElement>().ok())
+                .map(|input| input.value().trim().to_string())
+                .filter(|name| !name.is_empty());
+            return false;
+        };
+        self.0.borrow_mut().auth_error = problem;
+        self.render();
+        true
+    }
+
+    fn download_recovery_key(&self) {
+        let Some(key) = self.0.borrow().recovery_key_display.clone() else {
+            return;
+        };
+        let text = format!(
+            "Inkstone recovery key\n\n{key}\n\nThis key unlocks your notes if you forget your password. Keep it private and offline.\n"
+        );
+        let notice =
+            match download_bytes("inkstone-recovery-key.txt", text.as_bytes(), "text/plain") {
+                Ok(()) => "Recovery key downloaded".to_string(),
+                Err(error) => error,
+            };
+        self.0.borrow_mut().auth_notice = Some(notice);
+        self.render();
+    }
+
     fn copy_recovery_key(&self) {
         let Some(value) = self.0.borrow().recovery_key_display.clone() else {
             return;
@@ -3460,27 +3510,7 @@ impl Driver {
             self.render();
             return;
         }
-        if self.0.borrow().recovery_key_display.is_none() {
-            let (Ok(vault_key), Ok(recovery_key)) = (crypto::random_key(), crypto::random_key())
-            else {
-                self.0.borrow_mut().auth_error = Some("Secure randomness is unavailable".into());
-                self.render();
-                return;
-            };
-            let mut inner = self.0.borrow_mut();
-            inner.account_vault_key = Some(vault_key);
-            inner.recovery_key_display = Some(crypto::recovery_key_to_string(&recovery_key));
-            inner.new_account_setup_pending = true;
-            inner.auth_error =
-                Some("Save your recovery key somewhere safe, then confirm below.".into());
-            drop(inner);
-            self.render();
-            return;
-        }
-        if !recovery_confirmation_checked(&document) {
-            self.0.borrow_mut().auth_error =
-                Some("Confirm you've saved your recovery key first".into());
-            self.render();
+        if self.recovery_step_pending(&document) {
             return;
         }
         let (Some(token), Some(device_id)) = ({
@@ -3720,7 +3750,12 @@ impl Driver {
             let encrypted_metadata = crypto::encrypt(
                 &key,
                 &serde_json::to_vec(&WorkspaceMetadata {
-                    name: "My vault".into(),
+                    name: self
+                        .0
+                        .borrow_mut()
+                        .first_vault_name
+                        .take()
+                        .unwrap_or_else(|| "My vault".into()),
                     description: String::new(),
                     public_link: None,
                 })
@@ -3753,6 +3788,7 @@ impl Driver {
             self.put_key_envelope(&workspace, user, &vault_key, &key)
                 .await?;
             workspaces.push(workspace);
+            self.0.borrow_mut().starter_note_pending = true;
         }
 
         let stored_preference = workspace_db
@@ -3777,7 +3813,12 @@ impl Driver {
         };
         self.0.borrow_mut().workspaces = workspaces;
         self.activate_workspace(workspace, user, Some(&vault_key))
-            .await
+            .await?;
+        if self.0.borrow().starter_note_pending {
+            ui::state().create.set(None);
+            self.create_file(STARTER_NOTE_NAME);
+        }
+        Ok(())
     }
 
     async fn put_account_envelope(
@@ -8477,11 +8518,19 @@ impl Driver {
                             }
                             this.complete_pending_recent(doc_id);
 
-                            let should_add_welcome = {
+                            let (should_add_welcome, text) = {
                                 let mut inner = this.0.borrow_mut();
                                 let known_local_new = inner.locally_new_docs.remove(&doc_id);
-                                inner.client_state.view_doc().blocks.is_empty()
-                                    && (inner.local_mode || known_local_new)
+                                let text = if std::mem::take(&mut inner.starter_note_pending) {
+                                    STARTER_NOTE.to_string()
+                                } else {
+                                    String::new()
+                                };
+                                (
+                                    inner.client_state.view_doc().blocks.is_empty()
+                                        && (inner.local_mode || known_local_new),
+                                    text,
+                                )
                             };
                             if should_add_welcome {
                                 let update_id = UpdateId::new_v4();
@@ -8489,10 +8538,7 @@ impl Driver {
                                 let block_id = BlockId::new_v4();
                                 let block = inkstone_core::document::DocumentBlock::new(
                                     block_id,
-                                    // A new note is a blank page, ready to type into.
-                                    inkstone_core::document::BlockContent::Markdown {
-                                        text: String::new(),
-                                    },
+                                    inkstone_core::document::BlockContent::Markdown { text },
                                 );
                                 this.dispatch(ClientEvent::LocalIntent {
                                     op: DocumentOp::InsertBlock { idx: 0, block },
@@ -9378,7 +9424,11 @@ impl Driver {
             && phase != SessionPhase::Closed
             && phase != SessionPhase::Error;
 
-        let main_content = app_container.children().item(1).unwrap();
+        let main_content = app_container
+            .query_selector(".main-content")
+            .ok()
+            .flatten()
+            .unwrap();
         let live_page = main_content.last_element_child().unwrap();
         let page = document.create_element("div").unwrap();
         let _ = main_content.set_attribute("data-scroll-key", &inner.selected_doc_id.to_string());
@@ -9560,12 +9610,17 @@ impl Driver {
                 } else {
                     "document-header-card"
                 });
+                let fallback_title = inner
+                    .selected_path
+                    .as_deref()
+                    .map(panes::label)
+                    .unwrap_or_else(|| "Untitled note".into());
                 if inner.document_mode == DocumentMode::Edit {
                     let title_input = document.create_element("input").unwrap();
                     let title_input: web_sys::HtmlInputElement = title_input.unchecked_into();
                     title_input.set_type("text");
                     title_input.set_class_name("document-title-input");
-                    title_input.set_placeholder("Untitled note");
+                    title_input.set_placeholder(&fallback_title);
                     title_input
                         .set_attribute("aria-label", "Document title")
                         .unwrap();
@@ -9586,7 +9641,7 @@ impl Driver {
                     title.set_id("document-title");
                     title.set_class_name("document-title");
                     title.set_text_content(Some(if view_doc.title.is_empty() {
-                        "Untitled note"
+                        &fallback_title
                     } else {
                         &view_doc.title
                     }));
@@ -10065,7 +10120,20 @@ fn setup_event_delegation(driver: &Driver) -> Result<(), JsValue> {
             d_click.toggle_live_mode();
             return;
         }
-        if class == "owner-setup-btn" {
+        if class.contains("download-recovery-key-btn") {
+            d_click.download_recovery_key();
+            return;
+        }
+        if class.contains("auth-mode-btn") {
+            let mut inner = d_click.0.borrow_mut();
+            inner.signup_mode = !inner.signup_mode;
+            inner.auth_error = None;
+            inner.pending_focus_key = Some("auth-email".into());
+            drop(inner);
+            d_click.render();
+            return;
+        }
+        if class.contains("owner-setup-btn") {
             d_click.complete_owner_setup();
             return;
         }
@@ -10846,6 +10914,9 @@ thread_local! {
 
 const RATE_LIMITED: &str = "Durable update rate limit exceeded";
 
+const STARTER_NOTE_NAME: &str = "Start here";
+const STARTER_NOTE: &str = include_str!("starter_note.md");
+
 fn workspace_key_metadata(workspace_id: uuid::Uuid) -> String {
     format!("\0workspace_key:{workspace_id}")
 }
@@ -11373,6 +11444,14 @@ pub fn start_app() -> Result<(), JsValue> {
                             }
                             d.0.borrow_mut().device_id = Some(replacement);
                         }
+                        d.0.borrow_mut().open_signup = api::json::<
+                            AuthConfigResponse,
+                            serde_json::Value,
+                        >(
+                            "GET", "/api/auth/config", None
+                        )
+                        .await
+                        .is_ok_and(|config| config.open_signup);
                         d.0.borrow_mut().auth_phase = AuthPhase::SignedOut;
                         d.0.borrow_mut().auth_error = None;
                         d.render();
