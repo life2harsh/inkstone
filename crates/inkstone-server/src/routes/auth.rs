@@ -343,7 +343,10 @@ async fn logout(
     Ok(headers)
 }
 
-async fn me(Auth(auth_user): Auth) -> AppResult<Json<AuthUserResponse>> {
+async fn me(
+    State(state): State<AppState>,
+    Auth(auth_user): Auth,
+) -> AppResult<Json<AuthUserResponse>> {
     let email = auth_user
         .email
         .ok_or_else(|| AppError::BadRequest("Development user has no email".into()))?;
@@ -354,6 +357,7 @@ async fn me(Auth(auth_user): Auth) -> AppResult<Json<AuthUserResponse>> {
         id: auth_user.user_id.into(),
         email,
         device_id: device_id.into(),
+        connected_vaults: state.master_key.is_some(),
     }))
 }
 
@@ -559,6 +563,7 @@ fn auth_response(
             id: user_id,
             email,
             device_id,
+            connected_vaults: state.master_key.is_some(),
         }),
     ))
 }

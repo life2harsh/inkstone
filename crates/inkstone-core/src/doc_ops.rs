@@ -826,6 +826,76 @@ pub fn sequenced_replay(doc: &mut InkstoneDocument, update: DocumentUpdate) -> R
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncedDocumentSnapshot {
+    pub version: u32,
+    pub document: InkstoneDocument,
+    pub text_snapshot: crate::text_crdt::CollaborativeTextSnapshot,
+}
+
+pub const SYNCED_DOCUMENT_SNAPSHOT_VERSION: u32 = 1;
+
+pub fn preserve_collaborative_text(target: &mut InkstoneDocument, source: &InkstoneDocument) {
+    target.title.clone_from(&source.title);
+    for block in &mut target.blocks {
+        let Some(source_block) = source.get_block(block.id) else {
+            continue;
+        };
+        match (&mut block.content, &source_block.content) {
+            (BlockContent::Markdown { text }, BlockContent::Markdown { text: source }) => {
+                text.clone_from(source)
+            }
+            (BlockContent::Math { source }, BlockContent::Math { source: current }) => {
+                source.clone_from(current)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn replay_document(
+    doc_id: DocId,
+    snapshot: Option<SyncedDocumentSnapshot>,
+    updates: impl IntoIterator<Item = DocumentUpdate>,
+) -> Result<InkstoneDocument, String> {
+    use crate::text_crdt::{CollaborativeTextState, TextReplicaId};
+    let replica = TextReplicaId::new(1).map_err(|error| error.to_string())?;
+    let (mut document, mut text) = match snapshot {
+        Some(snapshot) => {
+            if snapshot.version != SYNCED_DOCUMENT_SNAPSHOT_VERSION
+                || snapshot.document.id != doc_id
+            {
+                return Err("snapshot identity or version is invalid".into());
+            }
+            let text = CollaborativeTextState::from_snapshot(replica, &snapshot.text_snapshot);
+            (snapshot.document, text)
+        }
+        None => {
+            let document = crate::document::new_document(doc_id);
+            let text = CollaborativeTextState::from_legacy(replica, &document);
+            (document, text)
+        }
+    };
+    let text = text.as_mut().map_err(|error| error.to_string())?;
+    for update in updates {
+        if update.doc_id != doc_id {
+            return Err("update identity mismatch".into());
+        }
+        if let DocumentOp::ApplyTextUpdateV2 { payload } = &update.op {
+            text.apply_update(&mut document, payload)
+                .map_err(|error| error.to_string())?;
+            continue;
+        }
+        let mut next = document.clone();
+        if let ReplayOutcome::Fatal { reason } = sequenced_replay(&mut next, update) {
+            return Err(reason);
+        }
+        preserve_collaborative_text(&mut next, &document);
+        document = next;
+    }
+    Ok(document)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

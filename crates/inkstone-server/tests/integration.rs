@@ -14,6 +14,8 @@ fn workspace_request() -> CreateWorkspaceRequest {
         workspace_id: Uuid::new_v4(),
         encrypted_metadata_b64: b64_encode(&[1; 16]),
         metadata_nonce_b64: b64_encode(&[2; 12]),
+        protection: Default::default(),
+        workspace_key_b64: None,
     }
 }
 

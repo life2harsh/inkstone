@@ -4300,10 +4300,16 @@ button.vault-switcher[aria-expanded="true"] {
   font-weight: 600;
 }
 
-.vault-access-text span {
+.vault-access-text span,
+.vault-access-text em {
   color: var(--text-3);
   font-size: 12.5px;
   line-height: 1.4;
+}
+
+.vault-access-choice:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .new-vault-actions {

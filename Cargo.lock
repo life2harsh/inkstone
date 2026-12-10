@@ -1697,8 +1697,6 @@ name = "inkstone-client"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "chacha20poly1305",
- "getrandom 0.2.17",
  "inkstone-core",
  "serde",
  "serde_json",
@@ -1711,7 +1709,9 @@ name = "inkstone-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chacha20poly1305",
  "chrono",
+ "getrandom 0.2.17",
  "serde",
  "serde_json",
  "stonepen-core",
@@ -1757,7 +1757,6 @@ dependencies = [
  "async-lock",
  "async-trait",
  "base64 0.22.1",
- "chacha20poly1305",
  "chrono",
  "comrak",
  "console_error_panic_hook",

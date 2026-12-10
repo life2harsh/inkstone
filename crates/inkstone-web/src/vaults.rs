@@ -2,7 +2,7 @@ use base64::Engine;
 use inkstone_core::protocol::{
     AuthUserResponse, EncryptedGuestName, GuestJoinRequest, GuestJoinResponse,
     PublicLinkAccessRequest, PublicLinkRequest, PublicLinkResponse, UpdateWorkspaceRequest,
-    WorkspaceKeyEnvelopeResponse, WorkspaceMemberResponse, WorkspaceResponse,
+    VaultProtection, WorkspaceKeyEnvelopeResponse, WorkspaceMemberResponse, WorkspaceResponse,
 };
 use leptos::prelude::{GetUntracked, Set, Update};
 use wasm_bindgen::{JsCast, JsValue};
@@ -69,6 +69,8 @@ impl VaultAccess {
 pub struct NewVaultDraft {
     pub name: String,
     pub access: VaultAccess,
+    pub protection: VaultProtection,
+    pub connected_available: bool,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -167,11 +169,65 @@ pub fn access_summary(workspace: &WorkspaceResponse) -> String {
     } else {
         "Public link"
     };
-    match (workspace.public_link, people) {
+    let summary = match (workspace.public_link, people) {
         (true, Some(people)) => format!("{link} · {people}"),
         (true, None) => link.into(),
         (false, Some(people)) => format!("Shared · {people}"),
         (false, None) => "Private".into(),
+    };
+    match workspace.protection {
+        VaultProtection::Connected => format!("{summary} · Connected"),
+        VaultProtection::Private => summary,
+    }
+}
+
+pub(crate) fn protection_choices(
+    selected: impl Fn() -> Option<VaultProtection> + Clone + Send + Sync + 'static,
+    available: bool,
+    action: &'static str,
+) -> impl leptos::IntoView {
+    use leptos::prelude::*;
+    let choices = [
+        (VaultProtection::Private, "lock", "Private (recommended)",
+            "Only your devices can read this vault. Not even the server. If you lose your password and recovery key, the notes are gone."),
+        (VaultProtection::Connected, "eye", "Connected",
+            "The server can also read this vault, so AI assistants (Claude, ChatGPT) and server search can work with it. Whoever runs the server can read it too."),
+    ]
+    .map(|(choice, icon, title, text)| {
+        let selected = selected.clone();
+        let disabled = choice == VaultProtection::Connected && !available;
+        view! {
+            <button
+                type="button"
+                class="vault-access-choice"
+                role="radio"
+                aria-checked=move || crate::ui::bool_str(selected() == Some(choice))
+                disabled=disabled
+                data-vault-action=action
+                data-protection=choice.as_str()
+                data-focus-key=format!("vault-protection-{}", choice.as_str())
+            >
+                {crate::icons::svg(icon, "icon")}
+                <span class="vault-access-text">
+                    <strong>{title}</strong>
+                    <span>{text}</span>
+                    {disabled.then(|| view! { <em>"This server isn't set up for connected vaults."</em> })}
+                </span>
+            </button>
+        }
+    });
+    view! {
+        <div class="vault-access-choices" role="radiogroup" aria-label="Who else can read it">
+            {choices.into_iter().collect_view()}
+        </div>
+    }
+}
+
+fn protection_of(control: &web_sys::Element) -> Option<VaultProtection> {
+    match control.get_attribute("data-protection")?.as_str() {
+        "private" => Some(VaultProtection::Private),
+        "connected" => Some(VaultProtection::Connected),
+        _ => None,
     }
 }
 
@@ -256,7 +312,7 @@ pub(crate) fn new_vault_view(ui: crate::ui::Ui) -> impl leptos::IntoView {
                     <section class="new-vault-dialog" role="dialog" aria-modal="true" aria-labelledby="new-vault-title">
                         <h2 id="new-vault-title">"New vault"</h2>
                         <p class="new-vault-intro">
-                            "A vault is a separate space with its own notes, folders and people. Everything in it is end-to-end encrypted."
+                            "A vault is a separate space with its own notes, folders and people."
                         </p>
                         <label class="new-vault-label" for="new-vault-name">"Name"</label>
                         <input
@@ -272,6 +328,12 @@ pub(crate) fn new_vault_view(ui: crate::ui::Ui) -> impl leptos::IntoView {
                         <div class="vault-access-choices" role="radiogroup" aria-labelledby="new-vault-access-label">
                             {choices.into_iter().collect_view()}
                         </div>
+                        <p class="new-vault-label">"Who else can read it"</p>
+                        {protection_choices(
+                            move || draft.with(|draft| draft.as_ref().map(|draft| draft.protection)),
+                            draft.with_untracked(|draft| draft.as_ref().is_some_and(|draft| draft.connected_available)),
+                            "protection",
+                        )}
                         {move || draft.with(|draft| draft.as_ref().and_then(|draft| draft.error.clone())).map(|error| view! {
                             <p class="settings-error" role="alert">{error}</p>
                         })}
@@ -295,9 +357,15 @@ impl Driver {
             return;
         }
         inner.settings_open = false;
+        let connected_available = inner
+            .auth_user
+            .as_ref()
+            .is_some_and(|user| user.connected_vaults);
         inner.new_vault = Some(NewVaultDraft {
             name: String::new(),
             access: VaultAccess::Private,
+            protection: VaultProtection::Private,
+            connected_available,
             busy: false,
             error: None,
         });
@@ -313,7 +381,7 @@ impl Driver {
     }
 
     pub(crate) fn submit_new_vault(&self) {
-        let (name, access) = {
+        let (name, access, protection) = {
             let mut inner = self.0.borrow_mut();
             let Some(draft) = inner.new_vault.as_mut() else {
                 return;
@@ -330,10 +398,10 @@ impl Driver {
             }
             draft.busy = true;
             draft.error = None;
-            (name, draft.access)
+            (name, draft.access, draft.protection)
         };
         self.render();
-        self.create_workspace(name, access);
+        self.create_workspace(name, access, protection);
     }
 
     pub(crate) fn vault_creation_failed(&self, message: String) {
@@ -430,6 +498,30 @@ impl Driver {
                     draft.access = access;
                 }
                 self.render();
+            }
+            "protection" => {
+                if let (Some(protection), Some(draft)) = (
+                    protection_of(&control),
+                    self.0.borrow_mut().new_vault.as_mut(),
+                ) {
+                    draft.protection = protection;
+                }
+                self.render();
+            }
+            "first-vault" => {
+                let user = {
+                    let mut inner = self.0.borrow_mut();
+                    inner.first_vault_protection = protection_of(&control);
+                    inner.auth_phase = AuthPhase::Checking;
+                    inner.auth_user.clone()
+                };
+                self.render();
+                if let Some(user) = user {
+                    let this = self.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        this.bootstrap_authenticated(user, None).await;
+                    });
+                }
             }
             "create" => self.submit_new_vault(),
             "link-enable" | "link-disable" => {
@@ -820,6 +912,7 @@ impl Driver {
                 id: details.user_id,
                 email: String::new(),
                 device_id: details.device_id,
+                connected_vaults: false,
             });
             if guest_name.is_some() {
                 inner.device_id = Some(details.device_id);
@@ -1053,5 +1146,10 @@ mod tests {
         workspace.public_link = true;
         assert_eq!(access_of(&workspace), VaultAccess::Public);
         assert_eq!(access_summary(&workspace), "Public link · 3 people");
+        workspace.protection = VaultProtection::Connected;
+        assert_eq!(
+            access_summary(&workspace),
+            "Public link · 3 people · Connected"
+        );
     }
 }

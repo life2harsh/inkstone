@@ -12,6 +12,7 @@ enum Screen {
     Checking,
     SignedOut { invite: bool },
     AwaitingKey,
+    FirstVault,
     Unlock { envelope: bool, recovering: bool },
 }
 
@@ -52,6 +53,7 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Option<Auth> {
                 invite: inner.pending_invite.is_some(),
             },
             AuthPhase::AwaitingKey => Screen::AwaitingKey,
+            AuthPhase::ChooseFirstVault => Screen::FirstVault,
             _ => Screen::Unlock {
                 envelope: inner.needs_key_envelope,
                 recovering: inner.pending_password.is_some(),
@@ -223,6 +225,12 @@ fn screen(ui: Ui, screen: Screen) -> AnyView {
                 {invite.then(|| view! { <button class="auth-register-btn secondary-btn">"Register and accept"</button> })}
             </div>
             <button class="request-password-reset-btn text-btn">"Forgot your password?"</button>
+        }
+        .into_any(),
+        Screen::FirstVault => view! {
+            <h2>"Set up your first vault"</h2>
+            <p class="auth-help">"You can make more vaults later, each with its own choice."</p>
+            {crate::vaults::protection_choices(|| None, true, "first-vault")}
         }
         .into_any(),
         Screen::AwaitingKey => view! {

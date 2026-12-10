@@ -1,3 +1,4 @@
+pub mod crypto;
 pub mod crypto_types;
 pub mod doc_ops;
 pub mod document;
@@ -13,7 +14,7 @@ pub mod text_crdt;
 pub use doc_ops::{
     CollaborativeInkUpdate, DOCUMENT_UPDATE_V2_VERSION, DOCUMENT_UPDATE_VERSION, DocumentOp,
     DocumentUpdate, INK_UPDATE_PAYLOAD_VERSION, InkBlockConversion, PageInkUpdate, ReplayOutcome,
-    sequenced_replay,
+    SYNCED_DOCUMENT_SNAPSHOT_VERSION, SyncedDocumentSnapshot, replay_document, sequenced_replay,
 };
 pub use document::{
     AnchorTarget, BlockContent, Comment, DEFAULT_SPACE_HEIGHT, DocumentBlock,

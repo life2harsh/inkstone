@@ -9,11 +9,12 @@ use crate::auth::Auth;
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use inkstone_core::crypto;
 use inkstone_core::protocol::{
     CreateWorkspaceRequest, EncryptedGuestName, GuestJoinRequest, GuestJoinResponse,
     PaginatedResponse, PublicLinkAccessRequest, PublicLinkRequest, PublicLinkResponse,
-    PutWorkspaceKeyEnvelopeRequest, UpdateWorkspaceRequest, WorkspaceKeyEnvelopeResponse,
-    WorkspaceResponse,
+    PutWorkspaceKeyEnvelopeRequest, UpdateWorkspaceRequest, VaultProtection,
+    WorkspaceKeyEnvelopeResponse, WorkspaceResponse,
 };
 
 const MAX_KEY_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -31,6 +32,7 @@ type WorkspaceRow = (
     bool,
     bool,
     i64,
+    String,
 );
 
 const WORKSPACE_COLUMNS: &str = "w.id, w.encrypted_metadata, w.metadata_nonce, w.metadata_version,
@@ -41,7 +43,8 @@ const WORKSPACE_COLUMNS: &str = "w.id, w.encrypted_metadata, w.metadata_nonce, w
      EXISTS(SELECT 1 FROM users u WHERE u.public_link_workspace_id = w.id),
      w.link_guests_can_edit,
      (SELECT COUNT(*) FROM workspace_members m JOIN users u ON u.id = m.user_id
-       WHERE m.workspace_id = w.id AND u.guest_workspace_id = w.id)";
+       WHERE m.workspace_id = w.id AND u.guest_workspace_id = w.id),
+     w.protection";
 
 fn workspace_response(row: WorkspaceRow) -> WorkspaceResponse {
     WorkspaceResponse {
@@ -56,6 +59,11 @@ fn workspace_response(row: WorkspaceRow) -> WorkspaceResponse {
         public_link: row.8,
         public_link_editable: row.8 && row.9,
         guest_count: row.10,
+        protection: if row.11 == "connected" {
+            VaultProtection::Connected
+        } else {
+            VaultProtection::Private
+        },
     }
 }
 
@@ -86,15 +94,54 @@ async fn create_workspace(
     let metadata_nonce =
         decode_bounded(&req.metadata_nonce_b64, 12, 12, "workspace metadata nonce")?;
     let workspace_id = req.workspace_id;
+    let server_key = match req.protection {
+        VaultProtection::Private => None,
+        VaultProtection::Connected => {
+            let master = state.master_key.ok_or_else(|| {
+                AppError::BadRequest("Connected vaults are not enabled on this server".into())
+            })?;
+            let key: [u8; 32] = decode_bounded(
+                req.workspace_key_b64.as_deref().unwrap_or_default(),
+                32,
+                32,
+                "workspace key",
+            )?
+            .try_into()
+            .map_err(|_| AppError::BadRequest("Invalid workspace key".into()))?;
+            crypto::open(
+                &key,
+                &metadata_nonce,
+                &encrypted_metadata,
+                &crypto::workspace_metadata_aad(workspace_id),
+            )
+            .map_err(|_| AppError::BadRequest("Workspace key does not open the vault".into()))?;
+            Some(
+                master
+                    .wrap_key(workspace_id, &key)
+                    .map_err(AppError::Internal)?,
+            )
+        }
+    };
     let mut tx = state.db.begin().await?;
 
-    sqlx::query("INSERT INTO workspaces (id, encrypted_metadata, metadata_nonce, owner_id) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO workspaces (id, encrypted_metadata, metadata_nonce, owner_id, protection) VALUES ($1, $2, $3, $4, $5)")
         .bind(workspace_id)
         .bind(&encrypted_metadata)
         .bind(&metadata_nonce)
         .bind(auth.user_id)
+        .bind(req.protection.as_str())
         .execute(&mut *tx)
         .await?;
+
+    if let Some((nonce, ciphertext)) = server_key {
+        sqlx::query("INSERT INTO server_workspace_keys (workspace_id, ciphertext, nonce, key_version) VALUES ($1, $2, $3, $4)")
+            .bind(workspace_id)
+            .bind(ciphertext)
+            .bind(nonce.as_slice())
+            .bind(crate::connected::MASTER_KEY_VERSION)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     sqlx::query(
         "INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'owner')",

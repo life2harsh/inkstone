@@ -25,6 +25,9 @@ const METADATA_STORE: &str = "metadata";
 const GLOBAL_METADATA_STORE: &str = "global_metadata";
 const MIGRATIONS_STORE: &str = "migrations";
 const QUARANTINE_STORE: &str = "quarantine";
+const DEVICE_WRAP_KEY: &str = "\0device_wrap_key";
+const FILE_MAGIC: &[u8; 4] = b"IKF1";
+const IV_LEN: usize = 12;
 const RECENT_NOTES_KEY: &str = "\x00recent_notes";
 const OWNERSHIP_PREFIX: &str = "\x00workspace_ownership:";
 
@@ -196,6 +199,7 @@ pub struct WorkspaceDb {
     db: IdbDatabase,
     active_scope: Rc<RefCell<Option<ActiveScope>>>,
     scope_generation: Rc<Cell<u64>>,
+    file_key: Rc<Cell<Option<[u8; 32]>>>,
 }
 
 impl WorkspaceDb {
@@ -283,6 +287,7 @@ impl WorkspaceDb {
             db,
             active_scope: Rc::new(RefCell::new(None)),
             scope_generation: Rc::new(Cell::new(0)),
+            file_key: Rc::new(Cell::new(None)),
         })
     }
 
@@ -312,6 +317,100 @@ impl WorkspaceDb {
         self.scope_generation
             .set(self.scope_generation.get().wrapping_add(1));
         *self.active_scope.borrow_mut() = None;
+        self.file_key.set(None);
+    }
+
+    fn file_cipher(&self) -> Option<([u8; 32], Vec<u8>)> {
+        match (*self.active_scope.borrow(), self.file_key.get()) {
+            (Some(ActiveScope::Workspace(id)), Some(key)) => {
+                Some((key, inkstone_core::crypto::local_file_aad(id)))
+            }
+            _ => None,
+        }
+    }
+
+    fn seal_file(&self, data: &[u8]) -> Result<Vec<u8>, WorkspaceStoreError> {
+        let Some((key, aad)) = self.file_cipher() else {
+            return Ok(data.to_vec());
+        };
+        let (nonce, sealed) =
+            inkstone_core::crypto::seal(&key, data, &aad).map_err(WorkspaceStoreError::Backend)?;
+        Ok([FILE_MAGIC.as_slice(), &nonce, &sealed].concat())
+    }
+
+    fn open_file(&self, raw: Vec<u8>) -> Result<Vec<u8>, WorkspaceStoreError> {
+        let Some(sealed) = raw.strip_prefix(FILE_MAGIC.as_slice()) else {
+            return Ok(raw);
+        };
+        let (key, aad) = self.file_cipher().ok_or_else(|| {
+            WorkspaceStoreError::Backend("encrypted local file needs its vault key".into())
+        })?;
+        let (nonce, sealed) = sealed.split_at(sealed.len().min(IV_LEN));
+        inkstone_core::crypto::open(&key, nonce, sealed, &aad).map_err(WorkspaceStoreError::Backend)
+    }
+
+    async fn device_key(&self) -> Result<web_sys::CryptoKey, WorkspaceStoreError> {
+        if let Some(key) = self
+            .read_value(GLOBAL_METADATA_STORE, DEVICE_WRAP_KEY)
+            .await?
+            .and_then(|key| key.dyn_into::<web_sys::CryptoKey>().ok())
+        {
+            return Ok(key);
+        }
+        let usages = js_sys::Array::of2(&"encrypt".into(), &"decrypt".into());
+        let key: web_sys::CryptoKey = await_promise(subtle()?.generate_key_with_object(
+            &web_sys::AesKeyGenParams::new("AES-GCM", 256),
+            false,
+            &usages,
+        ))
+        .await?
+        .unchecked_into();
+        self.write_value(GLOBAL_METADATA_STORE, DEVICE_WRAP_KEY, &key)
+            .await?;
+        Ok(key)
+    }
+
+    async fn device_cipher(
+        &self,
+        encrypt: bool,
+        iv: &[u8],
+        data: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, WorkspaceStoreError> {
+        let key = self.device_key().await?;
+        let params =
+            web_sys::AesGcmParams::new_with_u8_array("AES-GCM", &js_sys::Uint8Array::from(iv));
+        params.set_additional_data_u8_array(&js_sys::Uint8Array::from(aad));
+        let subtle = subtle()?;
+        let promise = if encrypt {
+            subtle.encrypt_with_object_and_u8_array(&params, &key, data)
+        } else {
+            subtle.decrypt_with_object_and_u8_array(&params, &key, data)
+        };
+        Ok(js_sys::Uint8Array::new(&await_promise(promise).await?).to_vec())
+    }
+
+    pub async fn device_seal(
+        &self,
+        data: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, WorkspaceStoreError> {
+        let mut iv = [0_u8; IV_LEN];
+        getrandom::getrandom(&mut iv).map_err(|e| WorkspaceStoreError::Backend(e.to_string()))?;
+        Ok([
+            iv.as_slice(),
+            &self.device_cipher(true, &iv, data, aad).await?,
+        ]
+        .concat())
+    }
+
+    pub async fn device_open(
+        &self,
+        sealed: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, WorkspaceStoreError> {
+        let (iv, data) = sealed.split_at(sealed.len().min(IV_LEN));
+        self.device_cipher(false, iv, data, aad).await
     }
 
     pub async fn activate_local_scope(&self) -> Result<(), WorkspaceStoreError> {
@@ -330,6 +429,7 @@ impl WorkspaceDb {
     pub async fn activate_workspace_scope(
         &self,
         workspace_id: uuid::Uuid,
+        key: [u8; 32],
     ) -> Result<(), WorkspaceStoreError> {
         self.clear_scope();
         let generation = self.scope_generation.get();
@@ -341,6 +441,7 @@ impl WorkspaceDb {
             ));
         }
         *self.active_scope.borrow_mut() = Some(scope);
+        self.file_key.set(Some(key));
         Ok(())
     }
 
@@ -581,49 +682,15 @@ impl WorkspaceDb {
     }
 
     async fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, WorkspaceStoreError> {
-        let tx = self
-            .db
-            .transaction_with_str_and_mode("files", IdbTransactionMode::Readonly)
-            .map_err(|e| WorkspaceStoreError::Backend(format!("tx: {:?}", e)))?;
-        let store = tx
-            .object_store("files")
-            .map_err(|e| WorkspaceStoreError::Backend(format!("store: {:?}", e)))?;
-        let request = store
-            .get(&JsValue::from_str(path))
-            .map_err(|e| WorkspaceStoreError::Backend(format!("get: {:?}", e)))?;
-
-        let result = await_request(request)
-            .await
-            .map_err(|e| WorkspaceStoreError::Backend(format!("await: {:?}", e)))?;
-
-        if result.is_undefined() || result.is_null() {
-            return Ok(None);
-        }
-
-        let array = js_sys::Uint8Array::new(&result);
-        Ok(Some(array.to_vec()))
+        Ok(self
+            .read_value(FILES_STORE, path)
+            .await?
+            .map(|value| js_sys::Uint8Array::new(&value).to_vec()))
     }
 
     async fn write_bytes(&self, path: &str, data: &[u8]) -> Result<(), WorkspaceStoreError> {
-        let tx = self
-            .db
-            .transaction_with_str_and_mode("files", IdbTransactionMode::Readwrite)
-            .map_err(|e| WorkspaceStoreError::Backend(format!("tx: {:?}", e)))?;
-        let store = tx
-            .object_store("files")
-            .map_err(|e| WorkspaceStoreError::Backend(format!("store: {:?}", e)))?;
-        let js_array = js_sys::Uint8Array::from(data);
-        let request = store
-            .put_with_key(&js_array, &JsValue::from_str(path))
-            .map_err(|e| WorkspaceStoreError::Backend(format!("put: {:?}", e)))?;
-
-        await_request(request)
+        self.write_value(FILES_STORE, path, &js_sys::Uint8Array::from(data))
             .await
-            .map_err(|e| WorkspaceStoreError::Backend(format!("await: {:?}", e)))?;
-        await_transaction(tx)
-            .await
-            .map_err(|e| WorkspaceStoreError::Backend(format!("tx await: {:?}", e)))?;
-        Ok(())
     }
 
     async fn delete_key(&self, store_name: &str, key: &str) -> Result<(), WorkspaceStoreError> {
@@ -652,26 +719,10 @@ impl WorkspaceDb {
         store_name: &str,
         key: &str,
     ) -> Result<Option<String>, WorkspaceStoreError> {
-        let tx = self
-            .db
-            .transaction_with_str_and_mode(store_name, IdbTransactionMode::Readonly)
-            .map_err(|e| WorkspaceStoreError::Backend(format!("tx: {:?}", e)))?;
-        let store = tx
-            .object_store(store_name)
-            .map_err(|e| WorkspaceStoreError::Backend(format!("store: {:?}", e)))?;
-        let request = store
-            .get(&JsValue::from_str(key))
-            .map_err(|e| WorkspaceStoreError::Backend(format!("get: {:?}", e)))?;
-
-        let result = await_request(request)
-            .await
-            .map_err(|e| WorkspaceStoreError::Backend(format!("await: {:?}", e)))?;
-
-        if result.is_undefined() || result.is_null() {
-            return Ok(None);
-        }
-
-        Ok(result.as_string())
+        Ok(self
+            .read_value(store_name, key)
+            .await?
+            .and_then(|value| value.as_string()))
     }
 
     async fn write_string(
@@ -680,24 +731,49 @@ impl WorkspaceDb {
         key: &str,
         value: &str,
     ) -> Result<(), WorkspaceStoreError> {
+        self.write_value(store_name, key, &JsValue::from_str(value))
+            .await
+    }
+
+    async fn read_value(
+        &self,
+        store_name: &str,
+        key: &str,
+    ) -> Result<Option<JsValue>, WorkspaceStoreError> {
+        let tx = self
+            .db
+            .transaction_with_str_and_mode(store_name, IdbTransactionMode::Readonly)
+            .map_err(|e| WorkspaceStoreError::Backend(format!("tx: {:?}", e)))?;
+        let request = tx
+            .object_store(store_name)
+            .and_then(|store| store.get(&JsValue::from_str(key)))
+            .map_err(|e| WorkspaceStoreError::Backend(format!("get: {:?}", e)))?;
+        let result = await_request(request)
+            .await
+            .map_err(|e| WorkspaceStoreError::Backend(format!("await: {:?}", e)))?;
+        Ok((!result.is_undefined() && !result.is_null()).then_some(result))
+    }
+
+    async fn write_value(
+        &self,
+        store_name: &str,
+        key: &str,
+        value: &JsValue,
+    ) -> Result<(), WorkspaceStoreError> {
         let tx = self
             .db
             .transaction_with_str_and_mode(store_name, IdbTransactionMode::Readwrite)
             .map_err(|e| WorkspaceStoreError::Backend(format!("tx: {:?}", e)))?;
-        let store = tx
+        let request = tx
             .object_store(store_name)
-            .map_err(|e| WorkspaceStoreError::Backend(format!("store: {:?}", e)))?;
-        let request = store
-            .put_with_key(&JsValue::from_str(value), &JsValue::from_str(key))
+            .and_then(|store| store.put_with_key(value, &JsValue::from_str(key)))
             .map_err(|e| WorkspaceStoreError::Backend(format!("put: {:?}", e)))?;
-
         await_request(request)
             .await
             .map_err(|e| WorkspaceStoreError::Backend(format!("await: {:?}", e)))?;
         await_transaction(tx)
             .await
-            .map_err(|e| WorkspaceStoreError::Backend(format!("tx await: {:?}", e)))?;
-        Ok(())
+            .map_err(|e| WorkspaceStoreError::Backend(format!("tx await: {:?}", e)))
     }
 
     async fn get_all_keys(&self, store_name: &str) -> Result<Vec<String>, WorkspaceStoreError> {
@@ -728,6 +804,22 @@ impl WorkspaceDb {
         }
         Ok(keys)
     }
+}
+
+fn subtle() -> Result<web_sys::SubtleCrypto, WorkspaceStoreError> {
+    web_sys::window()
+        .and_then(|window| window.crypto().ok())
+        .map(|crypto| crypto.subtle())
+        .ok_or_else(|| WorkspaceStoreError::Backend("WebCrypto is unavailable".into()))
+}
+
+async fn await_promise(
+    promise: Result<js_sys::Promise, JsValue>,
+) -> Result<JsValue, WorkspaceStoreError> {
+    let promise = promise.map_err(|e| WorkspaceStoreError::Backend(format!("{e:?}")))?;
+    wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|e| WorkspaceStoreError::Backend(format!("{e:?}")))
 }
 
 fn string_array(value: JsValue) -> Result<Vec<String>, WorkspaceStoreError> {
@@ -771,7 +863,7 @@ impl WorkspaceStore for WorkspaceDb {
             .read_bytes(&scoped_key(scope, WORKSPACE_MANIFEST_PATH))
             .await?;
         self.ensure_scope(scope)?;
-        match bytes {
+        match bytes.map(|data| self.open_file(data)).transpose()? {
             Some(data) => {
                 let text = std::str::from_utf8(&data)
                     .map_err(|e| WorkspaceStoreError::Serialization(format!("UTF-8: {}", e)))?;
@@ -783,8 +875,11 @@ impl WorkspaceStore for WorkspaceDb {
 
     async fn save_manifest(&self, manifest: &WorkspaceManifest) -> Result<(), WorkspaceStoreError> {
         let toml = serialize_manifest_toml(manifest)?;
-        self.write_bytes(&self.scoped_key(WORKSPACE_MANIFEST_PATH)?, toml.as_bytes())
-            .await
+        self.write_bytes(
+            &self.scoped_key(WORKSPACE_MANIFEST_PATH)?,
+            &self.seal_file(toml.as_bytes())?,
+        )
+        .await
     }
 
     async fn list_entries(&self) -> Result<Vec<WorkspaceEntry>, WorkspaceStoreError> {
@@ -823,7 +918,7 @@ impl WorkspaceStore for WorkspaceDb {
         let scope = self.scope()?;
         let result = self.read_bytes(&scoped_key(scope, path.as_str())).await?;
         self.ensure_scope(scope)?;
-        Ok(result)
+        result.map(|data| self.open_file(data)).transpose()
     }
 
     async fn write_file(
@@ -831,7 +926,7 @@ impl WorkspaceStore for WorkspaceDb {
         path: &WorkspacePath,
         data: &[u8],
     ) -> Result<(), WorkspaceStoreError> {
-        self.write_bytes(&self.scoped_key(path.as_str())?, data)
+        self.write_bytes(&self.scoped_key(path.as_str())?, &self.seal_file(data)?)
             .await
     }
 
@@ -1029,7 +1124,7 @@ impl WorkspaceStore for WorkspaceDb {
             if entry.kind != inkstone_workspace::WorkspaceEntryKind::Folder {
                 file_data.insert(
                     entry.path.clone(),
-                    self.read_file(&entry.path)
+                    self.read_bytes(&self.scoped_key(entry.path.as_str())?)
                         .await?
                         .ok_or_else(|| WorkspaceStoreError::NotFound(entry.path.as_str().into()))?,
                 );

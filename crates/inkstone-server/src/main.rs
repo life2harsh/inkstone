@@ -1,6 +1,6 @@
 use tracing_subscriber::EnvFilter;
 
-use inkstone_server::{app, config, db, email, owner_setup, state};
+use inkstone_server::{app, config, connected, db, email, owner_setup, state};
 
 struct OwnerSetupIssueArgs {
     email: String,
@@ -60,7 +60,10 @@ async fn main() {
 
     tracing::info!("Starting Inkstone server with config: {:?}", config);
 
-    let app_state = state::AppState::new(pool, config.clone());
+    let master_key =
+        connected::MasterKey::from_env().expect("Invalid connected vault configuration");
+    tracing::info!("Connected vaults enabled: {}", master_key.is_some());
+    let app_state = state::AppState::new(pool, config.clone()).with_master_key(master_key);
     let router = app::create_router(app_state);
 
     let addr = config.addr();

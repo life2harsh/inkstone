@@ -1,5 +1,7 @@
 use base64::Engine;
-use inkstone_server::{app, config::Config, db, owner_setup, state::AppState};
+use inkstone_server::{
+    app, config::Config, connected::MasterKey, db, owner_setup, state::AppState,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -83,8 +85,19 @@ pub async fn setup_with_pool(pool: PgPool) -> String {
     spawn_server(pool).await
 }
 
+pub async fn setup_with_master_key(master_key: Option<MasterKey>) -> (String, PgPool, AppState) {
+    let pool = db::create_test_pool().await;
+    cleanup_tables(&pool).await;
+    let state = AppState::new(pool.clone(), dev_config()).with_master_key(master_key);
+    (spawn_server_with_state(state.clone()).await, pool, state)
+}
+
 async fn spawn_server(pool: PgPool) -> String {
-    let config = Config {
+    spawn_server_with_config(pool, dev_config()).await
+}
+
+fn dev_config() -> Config {
+    Config {
         database_url: String::new(),
         host: "127.0.0.1".into(),
         port: 0,
@@ -102,8 +115,7 @@ async fn spawn_server(pool: PgPool) -> String {
         session_ttl_hours: 24,
         cookie_secure: false,
         log_level: "off".into(),
-    };
-    spawn_server_with_config(pool, config).await
+    }
 }
 
 async fn spawn_server_with_config(pool: PgPool, config: Config) -> String {

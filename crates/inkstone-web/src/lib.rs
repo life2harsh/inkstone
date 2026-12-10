@@ -77,7 +77,7 @@ use inkstone_core::protocol::{
     RegisterRequest, ServerWsMessage, SubmitInvitationKeyRequest, TokenRequest,
     TransferOwnershipRequest, TreeAssetMetadataUpdate, TreeDocPathUpdate, TreePathProjectionUpdate,
     UpdateAssetMetadataRequest, UpdateDocPathProjectionRequest, UpdateDocTitleProjectionRequest,
-    UpdateMemberRoleRequest, UpdateWorkspaceRequest, WorkspaceKeyEnvelopeResponse,
+    UpdateMemberRoleRequest, UpdateWorkspaceRequest, VaultProtection, WorkspaceKeyEnvelopeResponse,
     WorkspaceMemberResponse, WorkspaceResponse, WorkspaceTreeMutationRequest,
 };
 use inkstone_core::{
@@ -244,6 +244,7 @@ enum AuthPhase {
     SignedOut,
     UnlockRequired,
     AwaitingKey,
+    ChooseFirstVault,
     Ready,
 }
 
@@ -720,6 +721,7 @@ pub struct DriverInner {
     account_vault_key: Option<[u8; 32]>,
     recovery_key_display: Option<String>,
     new_account_setup_pending: bool,
+    first_vault_protection: Option<VaultProtection>,
     owner_setup_token: Option<String>,
     link_email: Option<String>,
     pending_password: Option<String>,
@@ -897,6 +899,7 @@ impl Driver {
                 account_vault_key: None,
                 recovery_key_display: None,
                 new_account_setup_pending: false,
+                first_vault_protection: None,
                 owner_setup_token: parse_owner_setup_fragment_from_window(),
                 owner_setup_in_flight: false,
                 sync_error: None,
@@ -3652,15 +3655,23 @@ impl Driver {
         };
         self.0.borrow_mut().account_vault_key = Some(vault_key);
         self.0.borrow_mut().pending_password = None;
-        let remembered = format!(
-            "{}:{}",
-            user.id,
-            base64::engine::general_purpose::STANDARD.encode(vault_key)
-        );
-        if let Err(error) = workspace_db
-            .set_global_metadata(REMEMBERED_VAULT_KEY, &remembered)
-            .await
-        {
+        let remembered = workspace_db
+            .device_seal(
+                &vault_key,
+                &crypto::account_vault_aad(user.id, "remembered"),
+            )
+            .await;
+        if let Err(error) = match remembered {
+            Ok(sealed) => {
+                workspace_db
+                    .set_global_metadata(
+                        REMEMBERED_VAULT_KEY,
+                        &base64::engine::general_purpose::STANDARD.encode(sealed),
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        } {
             web_sys::console::warn_1(&format!("Could not remember the unlock: {error:?}").into());
         }
         self.ensure_device_key(user, &workspace_db, &vault_key)
@@ -3714,45 +3725,26 @@ impl Driver {
                 self.render();
                 return Ok(());
             }
-            let workspace_id = uuid::Uuid::new_v4();
-            let mut key = [0_u8; 32];
-            getrandom::getrandom(&mut key).map_err(|error| error.to_string())?;
-            let encrypted_metadata = crypto::encrypt(
-                &key,
-                &serde_json::to_vec(&WorkspaceMetadata {
-                    name: "My vault".into(),
-                    description: String::new(),
-                    public_link: None,
-                })
-                .map_err(|error| error.to_string())?,
-                &crypto::workspace_metadata_aad(workspace_id),
-            )?;
-            let workspace = api::json::<WorkspaceResponse, _>(
-                "POST",
-                "/api/workspaces",
-                Some(&CreateWorkspaceRequest {
-                    workspace_id,
-                    encrypted_metadata_b64: encrypted_metadata.ciphertext_b64,
-                    metadata_nonce_b64: encrypted_metadata.nonce_b64,
-                }),
-            )
-            .await
-            .map_err(|error| error.message)?;
-            let local_envelope = crypto::encrypt(
-                &vault_key,
-                &key,
-                &crypto::workspace_key_aad(workspace.id, user.id),
-            )?;
-            workspace_db
-                .set_global_metadata(
-                    &workspace_key_metadata(workspace.id),
-                    &serde_json::to_string(&local_envelope).map_err(|error| error.to_string())?,
+            let chosen = self.0.borrow_mut().first_vault_protection.take();
+            let protection = match chosen {
+                Some(protection) => protection,
+                None if user.connected_vaults => {
+                    self.0.borrow_mut().auth_phase = AuthPhase::ChooseFirstVault;
+                    self.render();
+                    return Ok(());
+                }
+                None => VaultProtection::Private,
+            };
+            workspaces.push(
+                self.new_vault(
+                    user,
+                    &vault_key,
+                    &workspace_db,
+                    "My vault".into(),
+                    protection,
                 )
-                .await
-                .map_err(|error| format!("Failed to store workspace key: {error:?}"))?;
-            self.put_key_envelope(&workspace, user, &vault_key, &key)
-                .await?;
-            workspaces.push(workspace);
+                .await?,
+            );
         }
 
         let stored_preference = workspace_db
@@ -4250,7 +4242,7 @@ impl Driver {
             )
         };
         workspace_db
-            .activate_workspace_scope(workspace.id)
+            .activate_workspace_scope(workspace.id, key)
             .await
             .map_err(|error| format!("Failed to activate workspace storage: {error:?}"))?;
 
@@ -6667,7 +6659,67 @@ impl Driver {
         });
     }
 
-    fn create_workspace(&self, name: String, access: vaults::VaultAccess) {
+    async fn new_vault(
+        &self,
+        user: &AuthUserResponse,
+        vault_key: &[u8; 32],
+        workspace_db: &workspace_db::WorkspaceDb,
+        name: String,
+        protection: VaultProtection,
+    ) -> Result<WorkspaceResponse, String> {
+        let workspace_id = uuid::Uuid::new_v4();
+        let key = crypto::random_key()?;
+        let metadata = WorkspaceMetadata {
+            name,
+            description: String::new(),
+            public_link: None,
+        };
+        let encrypted = crypto::encrypt(
+            &key,
+            &serde_json::to_vec(&metadata).map_err(|error| error.to_string())?,
+            &crypto::workspace_metadata_aad(workspace_id),
+        )?;
+        let workspace = api::json::<WorkspaceResponse, _>(
+            "POST",
+            "/api/workspaces",
+            Some(&CreateWorkspaceRequest {
+                workspace_id,
+                encrypted_metadata_b64: encrypted.ciphertext_b64,
+                metadata_nonce_b64: encrypted.nonce_b64,
+                protection,
+                workspace_key_b64: (protection == VaultProtection::Connected)
+                    .then(|| base64::engine::general_purpose::STANDARD.encode(key)),
+            }),
+        )
+        .await
+        .map_err(|error| error.message)?;
+        let local_envelope = crypto::encrypt(
+            vault_key,
+            &key,
+            &crypto::workspace_key_aad(workspace_id, user.id),
+        )?;
+        workspace_db
+            .set_global_metadata(
+                &workspace_key_metadata(workspace_id),
+                &serde_json::to_string(&local_envelope).map_err(|error| error.to_string())?,
+            )
+            .await
+            .map_err(|error| {
+                format!("Workspace created but local key storage failed: {error:?}")
+            })?;
+        self.put_key_envelope(&workspace, user, vault_key, &key)
+            .await
+            .map_err(|error| format!("Workspace created but key upload can be retried: {error}"))?;
+        self.0.borrow_mut().workspaces.push(workspace.clone());
+        Ok(workspace)
+    }
+
+    fn create_workspace(
+        &self,
+        name: String,
+        access: vaults::VaultAccess,
+        protection: VaultProtection,
+    ) {
         let (Some(user), Some(vault_key), Some(workspace_db)) = ({
             let inner = self.0.borrow();
             (
@@ -6680,88 +6732,20 @@ impl Driver {
         };
         let this = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let workspace_id = uuid::Uuid::new_v4();
-            let key = match crypto::random_key() {
-                Ok(key) => key,
-                Err(error) => {
-                    this.vault_creation_failed(error);
-                    return;
-                }
-            };
-            let metadata = WorkspaceMetadata {
-                name,
-                description: String::new(),
-                public_link: None,
-            };
-            let encrypted = match serde_json::to_vec(&metadata)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    crypto::encrypt(&key, &bytes, &crypto::workspace_metadata_aad(workspace_id))
-                }) {
-                Ok(encrypted) => encrypted,
-                Err(error) => {
-                    this.vault_creation_failed(error);
-                    return;
-                }
-            };
-            let workspace = match api::json::<WorkspaceResponse, _>(
-                "POST",
-                "/api/workspaces",
-                Some(&CreateWorkspaceRequest {
-                    workspace_id,
-                    encrypted_metadata_b64: encrypted.ciphertext_b64,
-                    metadata_nonce_b64: encrypted.nonce_b64,
-                }),
-            )
-            .await
-            {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    this.vault_creation_failed(error.message);
-                    return;
-                }
-            };
-            let local_envelope = match crypto::encrypt(
-                &vault_key,
-                &key,
-                &crypto::workspace_key_aad(workspace_id, user.id),
-            ) {
-                Ok(envelope) => envelope,
-                Err(error) => {
-                    this.vault_creation_failed(error);
-                    return;
-                }
-            };
-            if let Err(error) = workspace_db
-                .set_global_metadata(
-                    &workspace_key_metadata(workspace_id),
-                    &serde_json::to_string(&local_envelope).unwrap(),
-                )
+            let result = match this
+                .new_vault(&user, &vault_key, &workspace_db, name, protection)
                 .await
             {
-                this.vault_creation_failed(format!(
-                    "Workspace created but local key storage failed: {error}"
-                ));
-                return;
+                Ok(workspace) => {
+                    this.activate_workspace(workspace, &user, Some(&vault_key))
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => this.vault_created(access).await,
+                Err(error) => this.vault_creation_failed(error),
             }
-            if let Err(error) = this
-                .put_key_envelope(&workspace, &user, &vault_key, &key)
-                .await
-            {
-                this.vault_creation_failed(format!(
-                    "Workspace created but key upload can be retried: {error}"
-                ));
-                return;
-            }
-            this.0.borrow_mut().workspaces.push(workspace.clone());
-            if let Err(error) = this
-                .activate_workspace(workspace, &user, Some(&vault_key))
-                .await
-            {
-                this.vault_creation_failed(error);
-                return;
-            }
-            this.vault_created(access).await;
         });
     }
 
@@ -6824,7 +6808,11 @@ impl Driver {
                         this.set_sync_error(error);
                     }
                 }
-                None => this.create_workspace("My vault".into(), vaults::VaultAccess::Private),
+                None => this.create_workspace(
+                    "My vault".into(),
+                    vaults::VaultAccess::Private,
+                    VaultProtection::Private,
+                ),
             }
         });
     }
@@ -10996,12 +10984,12 @@ async fn remembered_vault_key(workspace_db: &WorkspaceDb, user_id: uuid::Uuid) -
         .get_global_metadata(REMEMBERED_VAULT_KEY)
         .await
         .ok()??;
-    let (owner, key) = value.split_once(':')?;
-    if owner != user_id.to_string() {
-        return None;
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(key)
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?;
+    workspace_db
+        .device_open(&sealed, &crypto::account_vault_aad(user_id, "remembered"))
+        .await
         .ok()?
         .try_into()
         .ok()
@@ -11684,6 +11672,7 @@ mod tests {
             id: uuid::Uuid::from_u128(1),
             email: "member@example.test".into(),
             device_id: uuid::Uuid::from_u128(2),
+            connected_vaults: false,
         });
         let mut auth_phase = AuthPhase::Ready;
         let mut account_vault_key = Some([1; 32]);

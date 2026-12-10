@@ -1,6 +1,7 @@
 pub mod app;
 pub mod auth;
 pub mod config;
+pub mod connected;
 pub mod db;
 pub mod email;
 pub mod error;

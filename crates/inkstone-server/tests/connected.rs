@@ -1,0 +1,198 @@
+mod common;
+
+use common::*;
+use inkstone_core::crypto;
+use inkstone_core::protocol::{
+    CreateDocRequest, CreateWorkspaceRequest, PostSnapshotRequest, PostUpdateRequest,
+    VaultProtection, WorkspaceResponse,
+};
+use inkstone_core::{
+    BlockContent, BlockId, CollaborativeTextState, DocId, DocumentBlock, DocumentOp,
+    DocumentUpdate, SYNCED_DOCUMENT_SNAPSHOT_VERSION, SyncedDocumentSnapshot, TextEdit,
+    TextReplicaId, TextTarget, UpdateId, new_document,
+};
+use inkstone_server::connected::{self, MasterKey};
+use uuid::Uuid;
+
+async fn create_vault(
+    base: &str,
+    key: &[u8; 32],
+    protection: VaultProtection,
+    sent_key: Option<[u8; 32]>,
+) -> reqwest::Response {
+    let workspace_id = Uuid::new_v4();
+    let metadata =
+        crypto::encrypt(key, b"{}", &crypto::workspace_metadata_aad(workspace_id)).unwrap();
+    client()
+        .post(format!("{base}/api/workspaces"))
+        .headers(dev_headers())
+        .json(&CreateWorkspaceRequest {
+            workspace_id,
+            encrypted_metadata_b64: metadata.ciphertext_b64,
+            metadata_nonce_b64: metadata.nonce_b64,
+            protection,
+            workspace_key_b64: sent_key.map(|key| b64_encode(&key)),
+        })
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn post(base: &str, path: String, body: &impl serde::Serialize) {
+    let response = client()
+        .post(format!("{base}{path}"))
+        .headers(dev_headers())
+        .json(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+}
+
+async fn write_note(base: &str, workspace_id: Uuid, key: &[u8; 32]) -> Uuid {
+    let doc_id = DocId::new_v4();
+    post(
+        base,
+        format!("/api/workspaces/{workspace_id}/docs"),
+        &CreateDocRequest {
+            doc_id: doc_id.0,
+            encrypted_title_b64: None,
+            title_nonce_b64: None,
+            encrypted_path_b64: b64_encode(&[3; 16]),
+            path_nonce_b64: b64_encode(&[4; 12]),
+        },
+    )
+    .await;
+    let block_id = BlockId::new_v4();
+    let insert = DocumentOp::InsertBlock {
+        idx: 0,
+        block: DocumentBlock::new(
+            block_id,
+            BlockContent::Markdown {
+                text: "Hello connected".into(),
+            },
+        ),
+    };
+    let insert = DocumentUpdate {
+        version: insert.update_version(),
+        update_id: UpdateId::new_v4(),
+        doc_id,
+        applied_at_ms: 1,
+        op: insert,
+    };
+    let mut document = new_document(doc_id);
+    inkstone_core::sequenced_replay(&mut document, insert.clone());
+    let mut text = CollaborativeTextState::from_legacy(TextReplicaId(7), &document).unwrap();
+    let snapshot = SyncedDocumentSnapshot {
+        version: SYNCED_DOCUMENT_SNAPSHOT_VERSION,
+        document: document.clone(),
+        text_snapshot: text.snapshot(),
+    };
+    let edit = text
+        .local_document_edit(
+            &mut document,
+            UpdateId::new_v4(),
+            2,
+            TextTarget::Markdown(block_id),
+            TextEdit {
+                start_utf16: 15,
+                end_utf16: 15,
+                replacement: " world".into(),
+            },
+        )
+        .unwrap();
+    for update in [&insert, &edit] {
+        let sealed = crypto::encrypt(
+            key,
+            &serde_json::to_vec(update).unwrap(),
+            &crypto::update_aad(workspace_id, doc_id.0, update.update_id.0),
+        )
+        .unwrap();
+        post(
+            base,
+            format!("/api/docs/{}/updates", doc_id.0),
+            &PostUpdateRequest {
+                encrypted_update_b64: sealed.ciphertext_b64,
+                nonce_b64: sealed.nonce_b64,
+                aad_version: 1,
+                update_id: update.update_id,
+                sender_device_id: dev_device_id(),
+            },
+        )
+        .await;
+        if update.update_id == insert.update_id {
+            let sealed = crypto::encrypt(
+                key,
+                &serde_json::to_vec(&snapshot).unwrap(),
+                &crypto::snapshot_aad(workspace_id, doc_id.0, 1),
+            )
+            .unwrap();
+            post(
+                base,
+                format!("/api/docs/{}/snapshot", doc_id.0),
+                &PostSnapshotRequest {
+                    encrypted_snapshot_b64: sealed.ciphertext_b64,
+                    nonce_b64: sealed.nonce_b64,
+                    base_seq: 1,
+                    aad_version: 1,
+                },
+            )
+            .await;
+        }
+    }
+    doc_id.0
+}
+
+#[tokio::test]
+async fn connected_vault_doc_is_readable_server_side() {
+    let (base, pool, state) = setup_with_master_key(Some(MasterKey::new([9; 32]))).await;
+    let key = crypto::random_key().unwrap();
+    let response = create_vault(&base, &key, VaultProtection::Connected, Some(key)).await;
+    assert_eq!(response.status(), 200);
+    let workspace: WorkspaceResponse = response.json().await.unwrap();
+    assert_eq!(workspace.protection, VaultProtection::Connected);
+    let stored: Vec<u8> =
+        sqlx::query_scalar("SELECT ciphertext FROM server_workspace_keys WHERE workspace_id = $1")
+            .bind(workspace.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored.windows(32).any(|window| window == key));
+    let doc_id = write_note(&base, workspace.id, &key).await;
+    let markdown = connected::doc_markdown(&state, doc_id).await.unwrap();
+    assert!(markdown.contains("Hello connected world"), "{markdown}");
+}
+
+#[tokio::test]
+async fn private_vault_doc_is_not_readable_server_side() {
+    let (base, pool, state) = setup_with_master_key(Some(MasterKey::new([9; 32]))).await;
+    let key = crypto::random_key().unwrap();
+    let response = create_vault(&base, &key, VaultProtection::Private, None).await;
+    let workspace: WorkspaceResponse = response.json().await.unwrap();
+    assert_eq!(workspace.protection, VaultProtection::Private);
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_workspace_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 0);
+    let doc_id = write_note(&base, workspace.id, &key).await;
+    assert!(connected::doc_markdown(&state, doc_id).await.is_err());
+}
+
+#[tokio::test]
+async fn connected_vault_rejects_wrong_key_and_missing_master_key() {
+    let (base, _pool, _state) = setup_with_master_key(Some(MasterKey::new([9; 32]))).await;
+    let key = crypto::random_key().unwrap();
+    let wrong = create_vault(&base, &key, VaultProtection::Connected, Some([1; 32])).await;
+    assert_eq!(wrong.status(), 400);
+    let missing = create_vault(&base, &key, VaultProtection::Connected, None).await;
+    assert_eq!(missing.status(), 400);
+
+    let (base, _pool, state) = setup_with_master_key(None).await;
+    let disabled = create_vault(&base, &key, VaultProtection::Connected, Some(key)).await;
+    assert_eq!(disabled.status(), 400);
+    let private = create_vault(&base, &key, VaultProtection::Private, None).await;
+    let workspace: WorkspaceResponse = private.json().await.unwrap();
+    let doc_id = write_note(&base, workspace.id, &key).await;
+    assert!(connected::doc_markdown(&state, doc_id).await.is_err());
+}

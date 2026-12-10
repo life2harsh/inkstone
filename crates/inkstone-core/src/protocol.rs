@@ -108,6 +108,27 @@ pub struct CreateWorkspaceRequest {
     pub workspace_id: Uuid,
     pub encrypted_metadata_b64: String,
     pub metadata_nonce_b64: String,
+    #[serde(default)]
+    pub protection: VaultProtection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultProtection {
+    #[default]
+    Private,
+    Connected,
+}
+
+impl VaultProtection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Connected => "connected",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +313,8 @@ pub struct AuthUserResponse {
     pub id: Uuid,
     pub email: String,
     pub device_id: Uuid,
+    #[serde(default)]
+    pub connected_vaults: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,6 +597,8 @@ pub struct WorkspaceResponse {
     pub public_link_editable: bool,
     #[serde(default)]
     pub guest_count: i64,
+    #[serde(default)]
+    pub protection: VaultProtection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

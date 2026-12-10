@@ -1,6 +1,3 @@
-use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use inkstone_core::protocol::{ASSET_AAD_VERSION, ASSET_CHUNK_SIZE, MAX_ASSET_CHUNKS};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -155,13 +152,9 @@ pub fn chunk_aad(workspace_id: Uuid, asset_id: Uuid, version: i64, index: u32) -
 }
 
 fn seal(key: &[u8; 32], bytes: &[u8], aad: &[u8]) -> Result<(String, String), AssetCryptoError> {
-    let mut nonce = [0_u8; 12];
-    getrandom::getrandom(&mut nonce).map_err(|_| AssetCryptoError::InvalidEnvelope)?;
-    let ciphertext = ChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: bytes, aad })
-        .map_err(|_| AssetCryptoError::Authentication)?;
-    let encoder = base64::engine::general_purpose::STANDARD;
-    Ok((encoder.encode(ciphertext), encoder.encode(nonce)))
+    inkstone_core::crypto::encrypt(key, bytes, aad)
+        .map(|sealed| (sealed.ciphertext_b64, sealed.nonce_b64))
+        .map_err(|_| AssetCryptoError::InvalidEnvelope)
 }
 
 fn open(
@@ -170,24 +163,7 @@ fn open(
     nonce: &str,
     aad: &[u8],
 ) -> Result<Vec<u8>, AssetCryptoError> {
-    let decoder = base64::engine::general_purpose::STANDARD;
-    let ciphertext = decoder
-        .decode(ciphertext)
-        .map_err(|_| AssetCryptoError::InvalidEnvelope)?;
-    let nonce = decoder
-        .decode(nonce)
-        .map_err(|_| AssetCryptoError::InvalidEnvelope)?;
-    if nonce.len() != 12 {
-        return Err(AssetCryptoError::InvalidEnvelope);
-    }
-    ChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &ciphertext,
-                aad,
-            },
-        )
+    inkstone_core::crypto::decrypt(key, ciphertext, nonce, aad)
         .map_err(|_| AssetCryptoError::Authentication)
 }
 

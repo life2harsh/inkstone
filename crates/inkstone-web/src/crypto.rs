@@ -1,66 +1,13 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-pub const AAD_VERSION: i32 = 1;
+pub use inkstone_core::crypto::*;
+
 pub const WRAPPING_VERSION: i32 = 1;
-const NONCE_LEN: usize = 12;
 const PUBLIC_ENVELOPE_MAGIC: &[u8; 4] = b"IKX1";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Ciphertext {
-    pub ciphertext_b64: String,
-    pub nonce_b64: String,
-}
-
-pub fn workspace_key_aad(workspace_id: Uuid, user_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:workspace-key:{workspace_id}:{user_id}").into_bytes()
-}
-
-pub fn workspace_metadata_aad(workspace_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:workspace-metadata:{workspace_id}").into_bytes()
-}
-
-pub fn guest_name_aad(workspace_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:guest-name:{workspace_id}").into_bytes()
-}
-
-pub fn account_vault_aad(user_id: Uuid, kind: &str) -> Vec<u8> {
-    format!("inkstone:v1:account-vault:{user_id}:{kind}").into_bytes()
-}
-
-pub fn device_private_key_aad(user_id: Uuid, device_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:device-private-key:{user_id}:{device_id}").into_bytes()
-}
-
-pub fn presence_aad(workspace_id: Uuid, doc_id: Uuid, device_id: Uuid, counter: u64) -> Vec<u8> {
-    format!("inkstone:v1:presence:{workspace_id}:{doc_id}:{device_id}:{counter}").into_bytes()
-}
-
-pub fn path_aad(workspace_id: Uuid, doc_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:path:{workspace_id}:{doc_id}").into_bytes()
-}
-
-pub fn folder_path_aad(workspace_id: Uuid, folder_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:folder-path:{workspace_id}:{folder_id}").into_bytes()
-}
-
-pub fn title_aad(workspace_id: Uuid, doc_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:title:{workspace_id}:{doc_id}").into_bytes()
-}
-
-pub fn update_aad(workspace_id: Uuid, doc_id: Uuid, update_id: Uuid) -> Vec<u8> {
-    format!("inkstone:v1:update:{workspace_id}:{doc_id}:{update_id}").into_bytes()
-}
-
-pub fn snapshot_aad(workspace_id: Uuid, doc_id: Uuid, base_seq: i64) -> Vec<u8> {
-    format!("inkstone:v1:snapshot:{workspace_id}:{doc_id}:{base_seq}").into_bytes()
-}
 
 pub const MIN_PASSWORD_BYTES: usize = 12;
 
@@ -107,12 +54,6 @@ pub fn derive_account_kek(passphrase: &str, user_id: Uuid) -> Result<[u8; 32], S
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), &salt[..16], &mut key)
         .map_err(|e| e.to_string())?;
-    Ok(key)
-}
-
-pub fn random_key() -> Result<[u8; 32], String> {
-    let mut key = [0_u8; 32];
-    getrandom::getrandom(&mut key).map_err(|error| error.to_string())?;
     Ok(key)
 }
 
@@ -201,53 +142,6 @@ pub fn open_workspace_key_for_device(
         .map_err(|_| "Invitation envelope has an invalid key length".to_string())
 }
 
-pub fn encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Ciphertext, String> {
-    let mut nonce = [0_u8; NONCE_LEN];
-    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| "encryption failed".to_string())?;
-    let encoder = base64::engine::general_purpose::STANDARD;
-    Ok(Ciphertext {
-        ciphertext_b64: encoder.encode(ciphertext),
-        nonce_b64: encoder.encode(nonce),
-    })
-}
-
-pub fn decrypt(
-    key: &[u8; 32],
-    ciphertext_b64: &str,
-    nonce_b64: &str,
-    aad: &[u8],
-) -> Result<Vec<u8>, String> {
-    let decoder = base64::engine::general_purpose::STANDARD;
-    let ciphertext = decoder
-        .decode(ciphertext_b64)
-        .map_err(|_| "invalid ciphertext base64".to_string())?;
-    let nonce = decoder
-        .decode(nonce_b64)
-        .map_err(|_| "invalid nonce base64".to_string())?;
-    if nonce.len() != NONCE_LEN {
-        return Err("nonce must be 12 bytes".into());
-    }
-    ChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &ciphertext,
-                aad,
-            },
-        )
-        .map_err(|_| "authentication failed".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -275,78 +169,6 @@ mod tests {
         CollaborativeTextUpdate, DOCUMENT_UPDATE_V2_VERSION, DocId, DocumentOp, DocumentUpdate,
         TextTarget, UpdateId,
     };
-
-    #[test]
-    fn aad_is_deterministic_and_identity_bound() {
-        let workspace = Uuid::from_u128(1);
-        let doc = Uuid::from_u128(2);
-        let update = Uuid::from_u128(3);
-        assert_eq!(
-            update_aad(workspace, doc, update),
-            b"inkstone:v1:update:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002:00000000-0000-0000-0000-000000000003"
-        );
-        assert_ne!(
-            update_aad(workspace, doc, update),
-            update_aad(workspace, Uuid::from_u128(4), update)
-        );
-        assert_ne!(
-            snapshot_aad(workspace, doc, 8),
-            snapshot_aad(workspace, doc, 9)
-        );
-        assert_ne!(path_aad(workspace, doc), title_aad(workspace, doc));
-    }
-
-    #[test]
-    fn ciphertext_rejects_wrong_aad() {
-        let key = [7_u8; 32];
-        let encrypted = encrypt(&key, b"private", b"identity-a").unwrap();
-        assert_eq!(
-            decrypt(
-                &key,
-                &encrypted.ciphertext_b64,
-                &encrypted.nonce_b64,
-                b"identity-a"
-            )
-            .unwrap(),
-            b"private"
-        );
-        assert!(
-            decrypt(
-                &key,
-                &encrypted.ciphertext_b64,
-                &encrypted.nonce_b64,
-                b"identity-b"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn ciphertext_rejects_wrong_key_and_tampering() {
-        let encrypted = encrypt(&[1; 32], b"vault", b"aad").unwrap();
-        assert!(
-            decrypt(
-                &[2; 32],
-                &encrypted.ciphertext_b64,
-                &encrypted.nonce_b64,
-                b"aad"
-            )
-            .is_err()
-        );
-        let mut bytes = base64::engine::general_purpose::STANDARD
-            .decode(&encrypted.ciphertext_b64)
-            .unwrap();
-        bytes[0] ^= 1;
-        assert!(
-            decrypt(
-                &[1; 32],
-                &base64::engine::general_purpose::STANDARD.encode(bytes),
-                &encrypted.nonce_b64,
-                b"aad"
-            )
-            .is_err()
-        );
-    }
 
     #[test]
     fn recovery_key_and_account_vault_roundtrip() {
