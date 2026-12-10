@@ -155,3 +155,63 @@ test('a note page takes free-positioned text boxes', async ({ page }) => {
   await saved(page);
   expect(page.__browserErrors).toEqual([]);
 });
+
+test('shapes are dragged out, resized from any corner, rotated, and arrows drawn freely; undo walks ink and shapes in order', async ({ page }) => {
+  await resetWorkspace(page);
+  await openSidebar(page);
+  await page.locator('.explorer-new-board-btn').click();
+  await page.locator('.explorer-create-input').fill('Shapes');
+  await page.locator('.explorer-create-input').press('Enter');
+  await closeSidebar(page);
+  const board = page.locator('.board-host');
+  await expect(board).toBeVisible();
+  const box = await board.boundingBox();
+  const at = (fx, fy) => [box.x + box.width * fx, box.y + box.height * fy];
+  const drag = async (from, to) => {
+    await page.mouse.move(...from);
+    await page.mouse.down();
+    await page.mouse.move(...to, { steps: 8 });
+    await page.mouse.up();
+  };
+
+  await page.locator('.ink-pen[data-tool="pen"]').click();
+  await drag(at(0.1, 0.8), at(0.3, 0.85));
+  await expect.poll(async () => ((await activeDoc(page)).ink?.stonepen_json.match(/"Stroke":/g) ?? []).length).toBe(1);
+
+  await tool(page, 'rect');
+  const [x0, y0] = at(0.3, 0.2);
+  await drag([x0, y0], [x0 + 200, y0 + 100]);
+  await expect.poll(async () => (await items(page)).filter(i => i.kind === 'rect').length).toBe(1);
+  let rect = (await items(page)).find(i => i.kind === 'rect');
+  expect(Math.round(rect.w)).toBeGreaterThan(150);
+  expect(Math.round(rect.h)).toBeLessThan(rect.w);
+
+  const nw = await page.locator('.canvas-rect .canvas-handle.nw').boundingBox();
+  await drag([nw.x + nw.width / 2, nw.y + nw.height / 2], [nw.x - 40, nw.y - 30]);
+  await expect.poll(async () => Math.round((await items(page)).find(i => i.kind === 'rect').w)).toBeGreaterThan(Math.round(rect.w) + 20);
+
+  const knob = await page.locator('.canvas-rect .canvas-rotate').boundingBox();
+  const shape = await page.locator('.canvas-rect').boundingBox();
+  await drag([knob.x + knob.width / 2, knob.y + knob.height / 2], [shape.x + shape.width + 120, shape.y + shape.height / 2]);
+  await expect.poll(async () => (await items(page)).find(i => i.kind === 'rect').rot ?? 0).toBeGreaterThan(30);
+
+  await tool(page, 'connector');
+  await drag(at(0.6, 0.6), at(0.8, 0.7));
+  await expect.poll(async () => (await items(page)).filter(i => i.kind === 'arrow').length).toBe(1);
+
+  await board.focus();
+  for (const kind of ['arrow']) {
+    await page.keyboard.press('Control+z');
+    await expect.poll(async () => (await items(page)).filter(i => i.kind === kind).length).toBe(0);
+  }
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Control+z');
+  await page.keyboard.press('Control+z');
+  await expect.poll(async () => (await items(page)).length).toBe(0);
+  await expect.poll(async () => ((await activeDoc(page)).ink?.stonepen_json.match(/"Stroke":/g) ?? []).length).toBe(1);
+  await page.keyboard.press('Control+z');
+  await expect.poll(async () => ((await activeDoc(page)).ink?.stonepen_json.match(/"Stroke":/g) ?? []).length).toBe(0);
+  await page.keyboard.press('Control+Shift+z');
+  await expect.poll(async () => ((await activeDoc(page)).ink?.stonepen_json.match(/"Stroke":/g) ?? []).length).toBe(1);
+  expect(page.__browserErrors).toEqual([]);
+});

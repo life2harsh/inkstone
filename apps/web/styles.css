@@ -5898,7 +5898,6 @@ button.vault-switcher[aria-expanded="true"] {
   background: var(--bg-elevated);
   box-shadow: var(--shadow-sm);
   cursor: pointer;
-  overflow: hidden;
 }
 
 .canvas-note-title {
@@ -5906,6 +5905,10 @@ button.vault-switcher[aria-expanded="true"] {
 }
 
 .canvas-note-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
   color: var(--text-muted, var(--text));
   font-size: 13px;
   opacity: 0.8;
@@ -5913,8 +5916,11 @@ button.vault-switcher[aria-expanded="true"] {
 
 .canvas-image {
   border-radius: var(--radius-sm);
-  overflow: hidden;
   background: var(--bg-elevated);
+}
+
+.canvas-image > :is(img, canvas) {
+  border-radius: inherit;
 }
 
 .canvas-image img,
@@ -5926,16 +5932,49 @@ button.vault-switcher[aria-expanded="true"] {
   pointer-events: none;
 }
 
-.canvas-handle {
+.canvas-handle,
+.canvas-rotate {
+  --hs: calc(12px / var(--z, 1));
   position: absolute;
-  right: -7px;
-  bottom: -7px;
-  width: 12px;
-  height: 12px;
-  border: 2px solid var(--accent);
-  border-radius: 3px;
+  width: var(--hs);
+  height: var(--hs);
+  margin: calc(var(--hs) / -2);
+  border: calc(2px / var(--z, 1)) solid var(--accent);
+  border-radius: calc(3px / var(--z, 1));
   background: var(--bg-elevated);
-  cursor: nwse-resize;
+  touch-action: none;
+}
+
+.canvas-handle.nw { left: 0; top: 0; cursor: nwse-resize; }
+.canvas-handle.ne { left: 100%; top: 0; cursor: nesw-resize; }
+.canvas-handle.sw { left: 0; top: 100%; cursor: nesw-resize; }
+.canvas-handle.se { left: 100%; top: 100%; cursor: nwse-resize; }
+
+.canvas-rotate {
+  left: 50%;
+  top: calc(-28px / var(--z, 1));
+  border-radius: 50%;
+  cursor: grab;
+}
+
+.canvas-rotate::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  width: calc(2px / var(--z, 1));
+  height: calc(14px / var(--z, 1));
+  margin-left: calc(-1px / var(--z, 1));
+  background: var(--accent);
+}
+
+.canvas-end {
+  fill: var(--bg-elevated);
+  stroke: var(--accent);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: all;
+  cursor: move;
 }
 
 .canvas-editor {

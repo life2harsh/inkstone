@@ -19,7 +19,7 @@ pub(crate) const TOOLS: [(&str, &str, &str); 7] = [
     ("rect", "square", "Rectangle"),
     ("ellipse", "circle", "Ellipse"),
     ("diamond", "diamond", "Diamond"),
-    ("connector", "connector", "Connector"),
+    ("connector", "connector", "Arrow"),
     ("insert", "image", "Insert note or image"),
 ];
 const STICKY: &str = "250,204,21";
@@ -48,6 +48,11 @@ pub(crate) trait CanvasHost {
     fn insertable_paths(&self) -> Vec<String>;
 }
 
+enum Step {
+    Ops(Vec<DocumentOp>),
+    Ink,
+}
+
 enum Gesture {
     Pan(f64, f64),
     Move {
@@ -57,12 +62,23 @@ enum Gesture {
     },
     Resize {
         id: ItemId,
+        corner: (f32, f32),
         origin: (f64, f64),
-        size: (f32, f32),
+        start: CanvasItem,
+    },
+    Rotate {
+        id: ItemId,
+        center: (f64, f64),
+        from: f64,
+        rot: f32,
+    },
+    End {
+        id: ItemId,
+        tail: bool,
     },
     Marquee((f64, f64), (f64, f64)),
-    Connect(ItemId, (f64, f64)),
-    Place((f64, f64), (f64, f64)),
+    Connect(Option<ItemId>, (f64, f64), (f64, f64)),
+    Place((f64, f64), (f64, f64), (f64, f64)),
     Pinch(f64, (f64, f64)),
     Ink(i32),
 }
@@ -87,8 +103,8 @@ pub struct CanvasView {
     gesture: Option<Gesture>,
     editing: Option<ItemId>,
     picking: Option<(f64, f64)>,
-    undo: Vec<Vec<DocumentOp>>,
-    redo: Vec<Vec<DocumentOp>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     touches: HashMap<i32, (f64, f64)>,
     space: bool,
     guides: Vec<(bool, f64)>,
@@ -129,6 +145,7 @@ fn kind_name(kind: ItemKind) -> &'static str {
         ItemKind::Connector => "connector",
         ItemKind::Note => "note",
         ItemKind::Image => "image",
+        ItemKind::Arrow => "arrow",
     }
 }
 
@@ -154,9 +171,14 @@ fn center(item: &CanvasItem) -> (f64, f64) {
     )
 }
 
+fn turn((x, y): (f64, f64), deg: f32) -> (f64, f64) {
+    let (sin, cos) = f64::from(deg).to_radians().sin_cos();
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
 fn edge(item: &CanvasItem, toward: (f64, f64)) -> (f64, f64) {
     let (cx, cy) = center(item);
-    let (dx, dy) = (toward.0 - cx, toward.1 - cy);
+    let (dx, dy) = turn((toward.0 - cx, toward.1 - cy), -item.rot);
     let (hw, hh) = (
         f64::from(item.w / 2.0).max(1.0),
         f64::from(item.h / 2.0).max(1.0),
@@ -169,37 +191,43 @@ fn edge(item: &CanvasItem, toward: (f64, f64)) -> (f64, f64) {
         ItemKind::Diamond => 1.0 / (dx.abs() / hw + dy.abs() / hh),
         _ => (hw / dx.abs()).min(hh / dy.abs()),
     };
-    (cx + dx * t, cy + dy * t)
+    let (ox, oy) = turn((dx * t, dy * t), item.rot);
+    (cx + ox, cy + oy)
+}
+
+fn ends(item: &CanvasItem) -> ((f64, f64), (f64, f64)) {
+    let (x, y) = (f64::from(item.x), f64::from(item.y));
+    ((x, y), (x + f64::from(item.w), y + f64::from(item.h)))
+}
+
+fn bbox(item: &CanvasItem) -> (f64, f64, f64, f64) {
+    let ((x0, y0), (x1, y1)) = ends(item);
+    (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
 }
 
 fn arrow(from: (f64, f64), to: (f64, f64)) -> String {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let len = dx.hypot(dy).max(1e-6);
     let (ux, uy) = (dx / len, dy / len);
-    let (bx, by) = (to.0 - ux * 12.0, to.1 - uy * 12.0);
+    let (bx, by) = (to.0 - ux * 14.0, to.1 - uy * 14.0);
     format!(
         "M{:.1} {:.1}L{:.1} {:.1}M{:.1} {:.1}L{:.1} {:.1}L{:.1} {:.1}",
         from.0,
         from.1,
-        bx,
-        by,
         to.0,
         to.1,
-        bx - uy * 6.0,
-        by + ux * 6.0,
-        bx + uy * 6.0,
-        by - ux * 6.0
+        bx - uy * 7.0,
+        by + ux * 7.0,
+        to.0,
+        to.1,
+        bx + uy * 7.0,
+        by - ux * 7.0
     )
 }
 
 fn overlaps(item: &CanvasItem, rect: (f64, f64, f64, f64)) -> bool {
-    let (x, y, w, h) = (
-        f64::from(item.x),
-        f64::from(item.y),
-        f64::from(item.w),
-        f64::from(item.h),
-    );
-    x < rect.2 && x + w > rect.0 && y < rect.3 && y + h > rect.1
+    let (x0, y0, x1, y1) = bbox(item);
+    x0 < rect.2 && x1 > rect.0 && y0 < rect.3 && y1 > rect.1
 }
 
 fn rgb(color: (u8, u8, u8)) -> String {
@@ -403,12 +431,7 @@ impl CanvasView {
             .iter()
             .filter(|(_, item)| item.kind != ItemKind::Connector)
             .fold(None, |acc: Option<(f64, f64, f64, f64)>, (_, i)| {
-                let (x0, y0, x1, y1) = (
-                    f64::from(i.x),
-                    f64::from(i.y),
-                    f64::from(i.x + i.w),
-                    f64::from(i.y + i.h),
-                );
+                let (x0, y0, x1, y1) = bbox(i);
                 Some(acc.map_or((x0, y0, x1, y1), |a| {
                     (a.0.min(x0), a.1.min(y0), a.2.max(x1), a.3.max(y1))
                 }))
@@ -481,7 +504,12 @@ impl CanvasView {
             _ => text(),
         };
         if self.editable && self.selected.len() == 1 && self.selected.contains(id) {
-            html.push_str("<div class=\"canvas-handle\" data-handle></div>");
+            for corner in ["nw", "ne", "sw", "se"] {
+                html.push_str(&format!(
+                    "<div class=\"canvas-handle {corner}\" data-handle=\"{corner}\"></div>"
+                ));
+            }
+            html.push_str("<div class=\"canvas-rotate\" data-rotate></div>");
         }
         html
     }
@@ -504,7 +532,7 @@ impl CanvasView {
         let _ = node.set_attribute(
             "style",
             &format!(
-                "left:{}px;top:{}px;width:{}px;{}:{}px;z-index:{};{}",
+                "left:{}px;top:{}px;width:{}px;{}:{}px;z-index:{};{}{}",
                 item.x,
                 item.y,
                 item.w,
@@ -518,7 +546,12 @@ impl CanvasView {
                 if color.is_empty() {
                     String::new()
                 } else {
-                    format!("--c:{color}")
+                    format!("--c:{color};")
+                },
+                if item.rot == 0.0 {
+                    String::new()
+                } else {
+                    format!("transform:rotate({}deg)", item.rot)
                 }
             ),
         );
@@ -532,7 +565,7 @@ impl CanvasView {
         let mut seen = BTreeSet::new();
         let mut images = false;
         let mut bottom = 0.0_f32;
-        for (id, item) in items.iter().filter(|(_, i)| i.kind != ItemKind::Connector) {
+        for (id, item) in items.iter().filter(|(_, i)| !i.is_line()) {
             bottom = bottom.max(item.y + item.h);
             let visible = rect.is_none_or(|rect| overlaps(item, rect));
             if !visible && !self.selected.contains(id) && self.editing != Some(*id) {
@@ -588,13 +621,16 @@ impl CanvasView {
         let by_id: HashMap<ItemId, &CanvasItem> = items.iter().map(|(id, i)| (*id, i)).collect();
         let mut svg = String::new();
         for (id, item) in items {
-            let Some((a, b)) = item
+            let (from, to) = if item.kind == ItemKind::Arrow {
+                ends(item)
+            } else if let Some((a, b)) = item
                 .ends
                 .and_then(|(a, b)| Some((*by_id.get(&a)?, *by_id.get(&b)?)))
-            else {
+            {
+                (edge(a, center(b)), edge(b, center(a)))
+            } else {
                 continue;
             };
-            let (from, to) = (edge(a, center(b)), edge(b, center(a)));
             if let Some(r) = rect
                 && (from.0.max(to.0) < r.0
                     || from.0.min(to.0) > r.2
@@ -604,20 +640,44 @@ impl CanvasView {
                 continue;
             }
             let d = arrow(from, to);
+            let selected = self.selected.contains(id);
+            let grips = if selected && self.editable && item.kind == ItemKind::Arrow {
+                [(from, "0"), (to, "1")]
+                    .map(|((x, y), end)| {
+                        format!("<circle class=\"canvas-end\" data-end=\"{end}\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"6\"/>")
+                    })
+                    .concat()
+            } else {
+                String::new()
+            };
             svg.push_str(&format!(
-                "<g class=\"canvas-link{}\" data-item-id=\"{id}\"{}><path class=\"hit\" d=\"{d}\"/><path d=\"{d}\"/></g>",
-                if self.selected.contains(id) { " selected" } else { "" },
+                "<g class=\"canvas-link{}\" data-item-id=\"{id}\"{}><path class=\"hit\" d=\"{d}\"/><path d=\"{d}\"/>{grips}</g>",
+                if selected { " selected" } else { "" },
                 if item.color.is_empty() { String::new() } else { format!(" style=\"--c:{}\"", item.color) }
             ));
         }
         match &self.gesture {
-            Some(Gesture::Connect(from, to)) => {
-                if let Some(a) = by_id.get(from) {
-                    svg.push_str(&format!(
-                        "<path class=\"canvas-draft\" d=\"{}\"/>",
-                        arrow(edge(a, *to), *to)
-                    ));
-                }
+            Some(Gesture::Connect(from, start, to)) => {
+                let tail = from
+                    .and_then(|a| by_id.get(&a))
+                    .map_or(*start, |a| edge(a, *to));
+                svg.push_str(&format!(
+                    "<path class=\"canvas-draft\" d=\"{}\"/>",
+                    arrow(tail, *to)
+                ));
+            }
+            Some(Gesture::Place(a, start, b))
+                if (a.0 - b.0).hypot(a.1 - b.1) * self.cam.2 >= 8.0
+                    && tool_kind(&self.tool).is_some() =>
+            {
+                let _ = start;
+                svg.push_str(&format!(
+                    "<rect class=\"canvas-marquee\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>",
+                    a.0.min(b.0),
+                    a.1.min(b.1),
+                    (a.0 - b.0).abs(),
+                    (a.1 - b.1).abs()
+                ))
             }
             Some(Gesture::Marquee(a, b)) => svg.push_str(&format!(
                 "<rect class=\"canvas-marquee\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>",
@@ -663,27 +723,45 @@ impl CanvasView {
         let undo = invert(&self.shadow, &op);
         self.apply_local(&op);
         if !undo.is_empty() {
-            self.undo.push(undo);
+            self.undo.push(Step::Ops(undo));
             self.redo.clear();
         }
         out.push(Effect::Op(op));
     }
 
     pub(crate) fn history(&mut self, back: bool) -> Vec<Effect> {
-        let Some(group) = (if back { &mut self.undo } else { &mut self.redo }).pop() else {
+        let Some(step) = (if back { &mut self.undo } else { &mut self.redo }).pop() else {
             return Vec::new();
         };
-        let mut inverse = Vec::new();
         let mut out = Vec::new();
-        for op in group {
-            inverse.splice(0..0, invert(&self.shadow, &op));
-            self.apply_local(&op);
-            out.push(Effect::Op(op));
-        }
+        let step = match step {
+            Step::Ink => {
+                if let Some((_, ink)) = self.ink.as_mut() {
+                    if back {
+                        ink.handle.undo();
+                    } else {
+                        ink.handle.redo();
+                    }
+                    if let Ok(Some(update)) = ink.take_update() {
+                        out.push(Effect::Ink(update));
+                    }
+                }
+                Step::Ink
+            }
+            Step::Ops(group) => {
+                let mut inverse = Vec::new();
+                for op in group {
+                    inverse.splice(0..0, invert(&self.shadow, &op));
+                    self.apply_local(&op);
+                    out.push(Effect::Op(op));
+                }
+                Step::Ops(inverse)
+            }
+        };
         if back {
-            self.redo.push(inverse);
+            self.redo.push(step);
         } else {
-            self.undo.push(inverse);
+            self.undo.push(step);
         }
         self.selected
             .retain(|id| self.shadow.items.contains_key(id));
@@ -895,7 +973,7 @@ impl CanvasView {
         let mut ys = Vec::new();
         for (id, item) in &self.shadow.items {
             if start.contains_key(id)
-                || item.kind == ItemKind::Connector
+                || item.is_line()
                 || rect.is_some_and(|rect| !overlaps(item, rect))
             {
                 continue;
@@ -969,22 +1047,40 @@ impl CanvasView {
                 .is_some_and(|(_, ink)| ink.handle.forward_pointer_down(event));
             started.then(|| Gesture::Ink(event.pointer_id()))
         } else if self.editable && tool == "connector" {
-            match hit.filter(|id| self.shadow.items[id].ends.is_none()) {
-                Some(id) => Some(Gesture::Connect(id, at)),
-                None => self.board.then_some(Gesture::Pan(screen.0, screen.1)),
-            }
+            let from = hit.filter(|id| !self.shadow.items[id].is_line());
+            Some(Gesture::Connect(from, at, at))
         } else if self.editable && (tool_kind(&tool).is_some() || tool == "insert") {
-            Some(Gesture::Place(at, screen))
+            Some(Gesture::Place(at, screen, at))
         } else if self.editable
-            && inside(&target, "[data-handle]")
             && let Some(id) = hit
+            && let Some(handle) = target
+                .closest("[data-handle], [data-rotate], [data-end]")
+                .ok()
+                .flatten()
         {
-            let item = &self.shadow.items[&id];
-            Some(Gesture::Resize {
-                id,
-                origin: at,
-                size: (item.w, item.h),
-            })
+            let item = self.shadow.items[&id].clone();
+            if let Some(end) = handle.get_attribute("data-end") {
+                Some(Gesture::End {
+                    id,
+                    tail: end == "0",
+                })
+            } else if let Some(corner) = handle.get_attribute("data-handle") {
+                let sign = |c: char| if corner.contains(c) { 1.0 } else { -1.0 };
+                Some(Gesture::Resize {
+                    id,
+                    corner: (sign('e'), sign('s')),
+                    origin: at,
+                    start: item,
+                })
+            } else {
+                let center = center(&item);
+                Some(Gesture::Rotate {
+                    id,
+                    center,
+                    from: (at.1 - center.1).atan2(at.0 - center.0),
+                    rot: item.rot,
+                })
+            }
         } else if let Some(id) = hit {
             if event.shift_key() {
                 if !self.selected.remove(&id) {
@@ -1076,19 +1172,98 @@ impl CanvasView {
                     moved,
                 });
             }
-            Some(Gesture::Resize { id, origin, size }) => {
+            Some(Gesture::Resize {
+                id,
+                corner,
+                origin,
+                start,
+            }) => {
+                let (dx, dy) = turn((at.0 - origin.0, at.1 - origin.1), -start.rot);
+                let span = |half: f32, sign: f32, delta: f64| {
+                    let moved = sign * half + delta as f32;
+                    let (lo, hi) = if sign > 0.0 {
+                        (-half, moved.max(-half + MIN_SIZE))
+                    } else {
+                        (moved.min(half - MIN_SIZE), half)
+                    };
+                    (hi - lo, (lo + hi) / 2.0)
+                };
+                let (w, ox) = span(start.w / 2.0, corner.0, dx);
+                let (h, oy) = span(start.h / 2.0, corner.1, dy);
+                let (cx, cy) = center(&start);
+                let (ox, oy) = turn((f64::from(ox), f64::from(oy)), start.rot);
                 let patch = ItemPatch {
-                    w: Some((size.0 + (at.0 - origin.0) as f32).max(MIN_SIZE)),
-                    h: Some((size.1 + (at.1 - origin.1) as f32).max(MIN_SIZE)),
+                    x: Some((cx + ox) as f32 - w / 2.0),
+                    y: Some((cy + oy) as f32 - h / 2.0),
+                    w: Some(w),
+                    h: Some(h),
                     ..Default::default()
                 };
                 self.preview = [(id, patch)].into();
-                self.gesture = Some(Gesture::Resize { id, origin, size });
+                self.gesture = Some(Gesture::Resize {
+                    id,
+                    corner,
+                    origin,
+                    start,
+                });
+            }
+            Some(Gesture::Rotate {
+                id,
+                center,
+                from,
+                rot,
+            }) => {
+                let turned =
+                    rot as f64 + ((at.1 - center.1).atan2(at.0 - center.0) - from).to_degrees();
+                let step = if event.shift_key() { 15.0 } else { 90.0 };
+                let near = (turned / step).round() * step;
+                let deg = if event.shift_key() || (turned - near).abs() < 4.0 {
+                    near
+                } else {
+                    turned
+                };
+                self.preview = [(
+                    id,
+                    ItemPatch {
+                        rot: Some(deg.rem_euclid(360.0) as f32),
+                        ..Default::default()
+                    },
+                )]
+                .into();
+                self.gesture = Some(Gesture::Rotate {
+                    id,
+                    center,
+                    from,
+                    rot,
+                });
+            }
+            Some(Gesture::End { id, tail }) => {
+                if let Some(item) = self.shadow.items.get(&id) {
+                    let ((x0, y0), (x1, y1)) = ends(item);
+                    let ((x0, y0), (x1, y1)) = if tail { (at, (x1, y1)) } else { ((x0, y0), at) };
+                    self.preview = [(
+                        id,
+                        ItemPatch {
+                            x: Some(x0 as f32),
+                            y: Some(y0 as f32),
+                            w: Some((x1 - x0) as f32),
+                            h: Some((y1 - y0) as f32),
+                            ..Default::default()
+                        },
+                    )]
+                    .into();
+                }
+                self.gesture = Some(Gesture::End { id, tail });
             }
             Some(Gesture::Marquee(origin, _)) => {
                 self.gesture = Some(Gesture::Marquee(origin, at));
             }
-            Some(Gesture::Connect(from, _)) => self.gesture = Some(Gesture::Connect(from, at)),
+            Some(Gesture::Connect(from, start, _)) => {
+                self.gesture = Some(Gesture::Connect(from, start, at))
+            }
+            Some(Gesture::Place(origin, start, _)) => {
+                self.gesture = Some(Gesture::Place(origin, start, at))
+            }
             Some(Gesture::Ink(pointer)) => {
                 if let Some((_, ink)) = self.ink.as_mut() {
                     ink.handle.forward_pointer_move(event);
@@ -1115,7 +1290,12 @@ impl CanvasView {
         let preview = std::mem::take(&mut self.preview);
         self.guides.clear();
         match self.gesture.take() {
-            Some(Gesture::Move { moved: true, .. } | Gesture::Resize { .. }) if !cancelled => {
+            Some(
+                Gesture::Move { moved: true, .. }
+                | Gesture::Resize { .. }
+                | Gesture::Rotate { .. }
+                | Gesture::End { .. },
+            ) if !cancelled => {
                 if !preview.is_empty() {
                     self.commit(DocumentOp::PatchItems { patches: preview }, &mut out);
                 }
@@ -1126,11 +1306,13 @@ impl CanvasView {
                     self.shadow
                         .items
                         .iter()
-                        .filter(|(_, item)| item.ends.is_none() && overlaps(item, rect))
+                        .filter(|(_, item)| {
+                            item.kind != ItemKind::Connector && overlaps(item, rect)
+                        })
                         .map(|(id, _)| *id),
                 );
             }
-            Some(Gesture::Connect(from, _)) if !cancelled => {
+            Some(Gesture::Connect(from, start, _)) if !cancelled => {
                 let to = self
                     .host
                     .owner_document()
@@ -1139,14 +1321,28 @@ impl CanvasView {
                     })
                     .and_then(|e| item_id(&e))
                     .filter(|id| {
-                        *id != from && self.shadow.items.get(id).is_some_and(|i| i.ends.is_none())
+                        Some(*id) != from && self.shadow.items.get(id).is_some_and(|i| !i.is_line())
                     });
-                if let Some(to) = to {
-                    let item = CanvasItem {
+                let far = (at.0 - start.0).hypot(at.1 - start.1) * self.cam.2 >= 8.0;
+                let item = match (from, to) {
+                    (Some(from), Some(to)) => Some(CanvasItem {
                         ends: Some((from, to)),
+                        ..CanvasItem::new(ItemKind::Connector, 0.0, 0.0, 0.0, 0.0)
+                    }),
+                    _ if far => Some(CanvasItem::new(
+                        ItemKind::Arrow,
+                        start.0 as f32,
+                        start.1 as f32,
+                        (at.0 - start.0) as f32,
+                        (at.1 - start.1) as f32,
+                    )),
+                    _ => None,
+                };
+                if let Some(item) = item {
+                    let item = CanvasItem {
                         color: rgb(self.color),
                         z: self.shadow.next_item_z(),
-                        ..CanvasItem::new(ItemKind::Connector, 0.0, 0.0, 0.0, 0.0)
+                        ..item
                     };
                     let id = ItemId::new_v4();
                     self.commit(
@@ -1158,13 +1354,22 @@ impl CanvasView {
                     self.selected = [id].into();
                 }
             }
-            Some(Gesture::Place(origin, start)) if !cancelled => {
-                if (screen.0 - start.0).hypot(screen.1 - start.1) < 8.0 {
-                    if let Some((kind, w, h)) = tool_kind(&self.tool) {
-                        out.extend(self.create(kind, origin, (w, h), String::new()));
-                    } else {
-                        self.open_picker(screen, origin);
+            Some(Gesture::Place(origin, start, _)) if !cancelled => {
+                let dragged = (screen.0 - start.0).hypot(screen.1 - start.1) >= 8.0;
+                match tool_kind(&self.tool) {
+                    Some((kind, w, h)) if !dragged => {
+                        out.extend(self.create(kind, origin, (w, h), String::new()))
                     }
+                    Some((kind, _, _)) => {
+                        let size = (
+                            ((at.0 - origin.0).abs() as f32).max(MIN_SIZE),
+                            ((at.1 - origin.1).abs() as f32).max(MIN_SIZE),
+                        );
+                        let mid = ((origin.0 + at.0) / 2.0, (origin.1 + at.1) / 2.0);
+                        out.extend(self.create(kind, mid, size, String::new()))
+                    }
+                    None if !dragged => self.open_picker(screen, origin),
+                    None => {}
                 }
             }
             Some(Gesture::Ink(_)) => {
@@ -1176,6 +1381,8 @@ impl CanvasView {
                     }
                     if let Ok(Some(update)) = ink.take_update() {
                         out.push(Effect::Ink(update));
+                        self.undo.push(Step::Ink);
+                        self.redo.clear();
                     }
                 }
             }

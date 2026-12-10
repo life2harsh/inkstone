@@ -22,6 +22,7 @@ pub enum ItemKind {
     Connector,
     Note,
     Image,
+    Arrow,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +42,12 @@ pub struct CanvasItem {
     pub link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends: Option<(ItemId, ItemId)>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rot: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -59,6 +66,8 @@ pub struct ItemPatch {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rot: Option<f32>,
 }
 
 fn coord_ok(value: f32) -> bool {
@@ -82,17 +91,26 @@ impl CanvasItem {
             color: String::new(),
             link: String::new(),
             ends: None,
+            rot: 0.0,
         }
     }
 
     fn valid(&self) -> bool {
+        let line = self.kind == ItemKind::Arrow;
         coord_ok(self.x)
             && coord_ok(self.y)
-            && size_ok(self.w)
-            && size_ok(self.h)
+            && (size_ok(self.w) || line && coord_ok(self.w))
+            && (size_ok(self.h) || line && coord_ok(self.h))
+            && self.rot.is_finite()
             && self.z.is_finite()
             && self.text.len() <= MAX_ITEM_TEXT
             && (self.kind == ItemKind::Connector) == self.ends.is_some()
+    }
+}
+
+impl CanvasItem {
+    pub fn is_line(&self) -> bool {
+        matches!(self.kind, ItemKind::Connector | ItemKind::Arrow)
     }
 }
 
@@ -107,6 +125,7 @@ impl ItemPatch {
         set(&mut item.y, self.y);
         set(&mut item.w, self.w);
         set(&mut item.h, self.h);
+        set(&mut item.rot, self.rot);
         item.z = self.z.unwrap_or(item.z);
         if let Some(text) = &self.text {
             item.text.clone_from(text);
@@ -125,12 +144,15 @@ impl ItemPatch {
             z: self.z.map(|_| item.z),
             text: self.text.as_ref().map(|_| item.text.clone()),
             color: self.color.as_ref().map(|_| item.color.clone()),
+            rot: self.rot.map(|_| item.rot),
         }
     }
 
     fn valid(&self) -> bool {
-        [self.x, self.y].into_iter().flatten().all(coord_ok)
-            && [self.w, self.h].into_iter().flatten().all(size_ok)
+        [self.x, self.y, self.w, self.h, self.rot]
+            .into_iter()
+            .flatten()
+            .all(coord_ok)
             && self.z.is_none_or(f64::is_finite)
             && self.text.as_ref().is_none_or(|t| t.len() <= MAX_ITEM_TEXT)
     }
@@ -177,7 +199,7 @@ pub(crate) fn apply_item_op(
                 items
                     .get(id)
                     .or(doc.items.get(id))
-                    .is_some_and(|item| item.kind != ItemKind::Connector && item.valid())
+                    .is_some_and(|item| !item.is_line() && item.valid())
             };
             let mut accepted = Vec::with_capacity(items.len());
             for (id, item) in &items {
@@ -198,15 +220,22 @@ pub(crate) fn apply_item_op(
             }
         }
         DocumentOp::PatchItems { patches } => {
+            let fits = |item: &CanvasItem, patch: &ItemPatch| {
+                let mut next = item.clone();
+                patch.apply(&mut next);
+                patch.valid() && next.valid()
+            };
             for (id, patch) in &patches {
-                if !doc.items.contains_key(id) {
-                    reject(strict, &mut skipped, format!("item {id} not found"))?;
-                } else if !patch.valid() {
-                    reject(strict, &mut skipped, format!("patch for {id} is invalid"))?;
+                match doc.items.get(id) {
+                    None => reject(strict, &mut skipped, format!("item {id} not found"))?,
+                    Some(item) if !fits(item, patch) => {
+                        reject(strict, &mut skipped, format!("patch for {id} is invalid"))?
+                    }
+                    _ => {}
                 }
             }
             for (id, patch) in patches {
-                if let Some(item) = doc.items.get_mut(&id).filter(|_| patch.valid()) {
+                if let Some(item) = doc.items.get_mut(&id).filter(|item| fits(item, &patch)) {
                     patch.apply(item);
                 }
             }
@@ -472,6 +501,20 @@ mod tests {
             apply(&mut strict, link),
             Err(ApplyError::InvalidItem(_))
         ));
+    }
+
+    #[test]
+    fn free_arrows_point_any_way_but_boxes_stay_positive() {
+        let (a, s) = (ItemId::new_v4(), ItemId::new_v4());
+        let arrow = CanvasItem::new(ItemKind::Arrow, 10.0, 10.0, -80.0, -40.0);
+        let mut doc = board_with(vec![(a, arrow), (s, sticky(0.0))]);
+        assert_eq!(doc.items[&a].w, -80.0);
+        let flip = ItemPatch { w: Some(-5.0), rot: Some(45.0), ..Default::default() };
+        assert!(apply(&mut doc, patch(s, flip)).is_err());
+        let turn = ItemPatch { rot: Some(45.0), ..Default::default() };
+        apply(&mut doc, patch(s, turn)).unwrap();
+        assert_eq!(doc.items[&s].rot, 45.0);
+        assert!(!json(&doc).contains("\"rot\":0"));
     }
 
     #[test]
