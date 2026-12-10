@@ -1,5 +1,5 @@
 use async_lock::Mutex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -13,6 +13,54 @@ pub struct IndexedDb {
 
 thread_local! {
     static DOCUMENT_LOCKS: RefCell<HashMap<String, Rc<Mutex<()>>>> = RefCell::new(HashMap::new());
+    static VAULT_KEY: Cell<Option<(uuid::Uuid, [u8; 32])>> = const { Cell::new(None) };
+}
+
+pub fn set_vault_key(key: Option<(uuid::Uuid, [u8; 32])>) {
+    VAULT_KEY.with(|cell| cell.set(key));
+}
+
+fn record_key(storage_key: &str) -> Result<Option<[u8; 32]>, String> {
+    let Some(workspace) = storage_key
+        .split_once('/')
+        .and_then(|(workspace, _)| uuid::Uuid::parse_str(workspace).ok())
+    else {
+        return Ok(None);
+    };
+    match VAULT_KEY.with(Cell::get) {
+        Some((id, key)) if id == workspace => Ok(Some(key)),
+        _ => Err("vault key unavailable for local document".into()),
+    }
+}
+
+fn encode(storage_key: &str, json: &str) -> Result<JsValue, JsValue> {
+    Ok(match record_key(storage_key)? {
+        Some(key) => js_sys::Uint8Array::from(
+            inkstone_core::crypto::seal_local(
+                &key,
+                json.as_bytes(),
+                &inkstone_core::crypto::local_record_aad(storage_key),
+            )?
+            .as_slice(),
+        )
+        .into(),
+        None => JsValue::from_str(json),
+    })
+}
+
+fn decode(storage_key: &str, value: JsValue) -> Result<Option<String>, JsValue> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    if let Some(json) = value.as_string() {
+        return Ok(Some(json));
+    }
+    let raw = js_sys::Uint8Array::new(&value).to_vec();
+    let aad = inkstone_core::crypto::local_record_aad(storage_key);
+    let json = inkstone_core::crypto::open_local(record_key(storage_key)?.as_ref(), raw, &aad)?;
+    String::from_utf8(json)
+        .map(Some)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 async fn wait_for_request(request: IdbRequest) -> Result<JsValue, JsValue> {
@@ -161,15 +209,7 @@ impl IndexedDb {
         let store = tx.object_store("documents")?;
         let request = store.get(&JsValue::from_str(doc_id))?;
 
-        let result = wait_for_request(request).await?;
-        if result.is_undefined() || result.is_null() {
-            Ok(None)
-        } else {
-            let s = result
-                .as_string()
-                .ok_or_else(|| JsValue::from_str("Expected string value in IndexedDB"))?;
-            Ok(Some(s))
-        }
+        decode(doc_id, wait_for_request(request).await?)
     }
 
     pub fn close(&self) {
@@ -186,9 +226,8 @@ impl IndexedDb {
             .transaction_with_str_and_mode("documents", IdbTransactionMode::Readwrite)?;
         let store = tx.object_store("documents")?;
 
-        let key = JsValue::from_str(doc_id);
-        let val = JsValue::from_str(record_json);
-        let request = store.put_with_key(&val, &key)?;
+        let request =
+            store.put_with_key(&encode(doc_id, record_json)?, &JsValue::from_str(doc_id))?;
 
         wait_for_request(request).await?;
         wait_for_transaction(tx).await?;
@@ -211,21 +250,31 @@ impl IndexedDb {
             .db
             .transaction_with_str_and_mode("documents", IdbTransactionMode::Readwrite)?;
         let store = tx.object_store("documents")?;
-        let current = wait_for_request(store.get(&JsValue::from_str(doc_id))?).await?;
-        let current = if current.is_undefined() || current.is_null() {
-            None
-        } else {
-            Some(
-                current
-                    .as_string()
-                    .ok_or_else(|| JsValue::from_str("Expected string value in IndexedDB"))?,
-            )
-        };
-        let next = update(current)?;
-        wait_for_request(
-            store.put_with_key(&JsValue::from_str(&next), &JsValue::from_str(doc_id))?,
-        )
-        .await?;
+        let current = decode(
+            doc_id,
+            wait_for_request(store.get(&JsValue::from_str(doc_id))?).await?,
+        )?;
+        let next = encode(doc_id, &update(current)?)?;
+        wait_for_request(store.put_with_key(&next, &JsValue::from_str(doc_id))?).await?;
         wait_for_transaction(tx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_active_vault_seals_its_own_records() {
+        let workspace = uuid::Uuid::from_u128(5);
+        let own = format!("{workspace}/doc");
+        set_vault_key(None);
+        assert_eq!(record_key("local/doc"), Ok(None));
+        assert!(record_key(&own).is_err());
+        set_vault_key(Some((workspace, [9; 32])));
+        assert_eq!(record_key(&own), Ok(Some([9; 32])));
+        assert!(record_key(&format!("{}/doc", uuid::Uuid::from_u128(6))).is_err());
+        assert_eq!(record_key("local/doc"), Ok(None));
+        set_vault_key(None);
     }
 }

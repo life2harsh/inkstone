@@ -57,3 +57,11 @@ breaks into it while it runs) can read connected vaults. Use it only on a server
   encrypted with the workspace key (AAD `inkstone:v1:local-file:{workspace_id}`) and
   prefixed with `IKF1`. Older plaintext entries are still readable and get encrypted on
   their next write. Local-only mode has no key and stays plaintext.
+- Document records in `inkstone_local_db/documents` (confirmed state, pending updates, text
+  snapshots) are stored as `IKF1` bytes sealed with the workspace key under AAD
+  `inkstone:v1:local-record:{workspace_id}/{doc_id}`. Values in the scoped `metadata` store
+  (recent notes, asset and folder ids, ownership, path envelopes) use the files AAD. Old
+  string values are read as plaintext and sealed on their next write. A record of a vault
+  whose key is not active is neither read nor written.
+- Still plaintext: IndexedDB keys, which include note and folder paths in the `files`,
+  `folders`, `doc_map` and `metadata` stores. The search index lives only in memory.

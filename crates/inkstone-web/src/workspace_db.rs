@@ -26,7 +26,6 @@ const GLOBAL_METADATA_STORE: &str = "global_metadata";
 const MIGRATIONS_STORE: &str = "migrations";
 const QUARANTINE_STORE: &str = "quarantine";
 const DEVICE_WRAP_KEY: &str = "\0device_wrap_key";
-const FILE_MAGIC: &[u8; 4] = b"IKF1";
 const IV_LEN: usize = 12;
 const RECENT_NOTES_KEY: &str = "\x00recent_notes";
 const OWNERSHIP_PREFIX: &str = "\x00workspace_ownership:";
@@ -318,6 +317,7 @@ impl WorkspaceDb {
             .set(self.scope_generation.get().wrapping_add(1));
         *self.active_scope.borrow_mut() = None;
         self.file_key.set(None);
+        crate::indexed_db::set_vault_key(None);
     }
 
     fn file_cipher(&self) -> Option<([u8; 32], Vec<u8>)> {
@@ -330,23 +330,37 @@ impl WorkspaceDb {
     }
 
     fn seal_file(&self, data: &[u8]) -> Result<Vec<u8>, WorkspaceStoreError> {
-        let Some((key, aad)) = self.file_cipher() else {
-            return Ok(data.to_vec());
-        };
-        let (nonce, sealed) =
-            inkstone_core::crypto::seal(&key, data, &aad).map_err(WorkspaceStoreError::Backend)?;
-        Ok([FILE_MAGIC.as_slice(), &nonce, &sealed].concat())
+        match self.file_cipher() {
+            Some((key, aad)) => inkstone_core::crypto::seal_local(&key, data, &aad)
+                .map_err(WorkspaceStoreError::Backend),
+            None => Ok(data.to_vec()),
+        }
     }
 
     fn open_file(&self, raw: Vec<u8>) -> Result<Vec<u8>, WorkspaceStoreError> {
-        let Some(sealed) = raw.strip_prefix(FILE_MAGIC.as_slice()) else {
-            return Ok(raw);
-        };
-        let (key, aad) = self.file_cipher().ok_or_else(|| {
-            WorkspaceStoreError::Backend("encrypted local file needs its vault key".into())
-        })?;
-        let (nonce, sealed) = sealed.split_at(sealed.len().min(IV_LEN));
-        inkstone_core::crypto::open(&key, nonce, sealed, &aad).map_err(WorkspaceStoreError::Backend)
+        let cipher = self.file_cipher();
+        let (key, aad) = cipher
+            .as_ref()
+            .map(|(k, a)| (Some(k), a.as_slice()))
+            .unwrap_or_default();
+        inkstone_core::crypto::open_local(key, raw, aad).map_err(WorkspaceStoreError::Backend)
+    }
+
+    fn seal_value(&self, value: &str) -> Result<JsValue, WorkspaceStoreError> {
+        Ok(match self.file_cipher() {
+            Some(_) => {
+                js_sys::Uint8Array::from(self.seal_file(value.as_bytes())?.as_slice()).into()
+            }
+            None => JsValue::from_str(value),
+        })
+    }
+
+    fn open_value(&self, value: JsValue) -> Result<String, WorkspaceStoreError> {
+        match value.as_string() {
+            Some(value) => Ok(value),
+            None => String::from_utf8(self.open_file(js_sys::Uint8Array::new(&value).to_vec())?)
+                .map_err(|e| WorkspaceStoreError::Serialization(e.to_string())),
+        }
     }
 
     async fn device_key(&self) -> Result<web_sys::CryptoKey, WorkspaceStoreError> {
@@ -442,6 +456,7 @@ impl WorkspaceDb {
         }
         *self.active_scope.borrow_mut() = Some(scope);
         self.file_key.set(Some(key));
+        crate::indexed_db::set_vault_key(Some((workspace_id, key)));
         Ok(())
     }
 
@@ -1044,7 +1059,7 @@ impl WorkspaceStore for WorkspaceDb {
         for (old, new, value) in metadata_values {
             metadata_store
                 .put_with_key(
-                    &JsValue::from_str(&value),
+                    &self.seal_value(&value)?,
                     &JsValue::from_str(&self.scoped_key(&new)?),
                 )
                 .map_err(|e| WorkspaceStoreError::Backend(format!("put metadata: {e:?}")))?;
@@ -1203,7 +1218,7 @@ impl WorkspaceStore for WorkspaceDb {
         for (old, new, value) in metadata {
             metadata_store
                 .put_with_key(
-                    &JsValue::from_str(&value),
+                    &self.seal_value(&value)?,
                     &JsValue::from_str(&self.scoped_key(&new)?),
                 )
                 .map_err(|error| {
@@ -1329,15 +1344,19 @@ impl WorkspaceDb {
     pub async fn get_metadata(&self, key: &str) -> Result<Option<String>, WorkspaceStoreError> {
         let scope = self.scope()?;
         let result = self
-            .read_string(METADATA_STORE, &scoped_key(scope, key))
+            .read_value(METADATA_STORE, &scoped_key(scope, key))
             .await?;
         self.ensure_scope(scope)?;
-        Ok(result)
+        result.map(|value| self.open_value(value)).transpose()
     }
 
     pub async fn set_metadata(&self, key: &str, value: &str) -> Result<(), WorkspaceStoreError> {
-        self.write_string(METADATA_STORE, &self.scoped_key(key)?, value)
-            .await
+        self.write_value(
+            METADATA_STORE,
+            &self.scoped_key(key)?,
+            &self.seal_value(value)?,
+        )
+        .await
     }
 
     pub async fn get_global_metadata(

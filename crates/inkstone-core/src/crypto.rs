@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub const AAD_VERSION: i32 = 1;
 pub const NONCE_LEN: usize = 12;
+pub const LOCAL_MAGIC: &[u8; 4] = b"IKF1";
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +25,10 @@ pub fn server_workspace_key_aad(workspace_id: Uuid) -> Vec<u8> {
 
 pub fn local_file_aad(workspace_id: Uuid) -> Vec<u8> {
     format!("inkstone:v1:local-file:{workspace_id}").into_bytes()
+}
+
+pub fn local_record_aad(storage_key: &str) -> Vec<u8> {
+    format!("inkstone:v1:local-record:{storage_key}").into_bytes()
 }
 
 pub fn workspace_metadata_aad(workspace_id: Uuid) -> Vec<u8> {
@@ -111,6 +116,20 @@ pub fn open(
         .map_err(|_| "authentication failed".to_string())
 }
 
+pub fn seal_local(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    let (nonce, sealed) = seal(key, data, aad)?;
+    Ok([LOCAL_MAGIC.as_slice(), &nonce, &sealed].concat())
+}
+
+pub fn open_local(key: Option<&[u8; 32]>, raw: Vec<u8>, aad: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(sealed) = raw.strip_prefix(LOCAL_MAGIC.as_slice()) else {
+        return Ok(raw);
+    };
+    let key = key.ok_or("encrypted local data needs its vault key")?;
+    let (nonce, sealed) = sealed.split_at(sealed.len().min(NONCE_LEN));
+    open(key, nonce, sealed, aad)
+}
+
 pub fn encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Ciphertext, String> {
     let (nonce, ciphertext) = seal(key, plaintext, aad)?;
     Ok(Ciphertext {
@@ -178,5 +197,21 @@ mod tests {
         let mut bytes = B64.decode(&encrypted.ciphertext_b64).unwrap();
         bytes[0] ^= 1;
         assert!(open_with(&key, &B64.encode(bytes), b"identity-a").is_err());
+    }
+
+    #[test]
+    fn local_values_round_trip_and_pass_legacy_plaintext_through() {
+        let key = [3_u8; 32];
+        let aad = local_record_aad("ws/doc");
+        let sealed = seal_local(&key, b"{\"title\":\"x\"}", &aad).unwrap();
+        assert!(sealed.starts_with(LOCAL_MAGIC));
+        assert!(!sealed.windows(5).any(|w| w == b"title"));
+        assert_eq!(
+            open_local(Some(&key), sealed.clone(), &aad).unwrap(),
+            b"{\"title\":\"x\"}"
+        );
+        assert!(open_local(Some(&key), sealed.clone(), &local_record_aad("ws/other")).is_err());
+        assert!(open_local(None, sealed, &aad).is_err());
+        assert_eq!(open_local(None, b"{}".to_vec(), &aad).unwrap(), b"{}");
     }
 }
