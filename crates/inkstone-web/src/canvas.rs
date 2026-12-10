@@ -22,7 +22,6 @@ pub(crate) const TOOLS: [(&str, &str, &str); 7] = [
     ("connector", "connector", "Connector"),
     ("insert", "image", "Insert note or image"),
 ];
-const INK_TOOLS: [&str; 4] = ["pen", "highlighter", "eraser", "lasso"];
 const STICKY: &str = "250,204,21";
 const SNAP_PX: f64 = 6.0;
 const MIN_SIZE: f32 = 24.0;
@@ -318,7 +317,8 @@ impl CanvasView {
             .host
             .class_list()
             .toggle_with_force("creating", creating);
-        let inking = editable && INK_TOOLS.contains(&tool);
+        let inking = editable
+            && (crate::page_driver::tool_draws(tool) || matches!(tool, "eraser" | "lasso"));
         let _ = self.host.class_list().toggle_with_force("inking", inking);
         if let Some((_, ink)) = self.ink.as_mut() {
             if ink.read_only == editable {
@@ -958,7 +958,11 @@ impl CanvasView {
         let pan = self.board && (self.space || event.button() == 1);
         self.gesture = if pan {
             Some(Gesture::Pan(screen.0, screen.1))
-        } else if self.editable && self.board && INK_TOOLS.contains(&tool.as_str()) {
+        } else if self.editable
+            && self.board
+            && (crate::page_driver::tool_draws(&tool)
+                || matches!(tool.as_str(), "eraser" | "lasso"))
+        {
             let started = self
                 .ink
                 .as_mut()

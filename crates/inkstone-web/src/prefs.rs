@@ -75,7 +75,7 @@ pub const PREFS: &[Pref] = &[
     Pref {
         key: "paper",
         label: "Paper",
-        default: "plain",
+        default: "dots",
         options: &[
             ("plain", "Plain"),
             ("lined", "Lined"),

@@ -81,14 +81,65 @@ fn is_gesture_click(event: &web_sys::MouseEvent) -> bool {
         && (f64::from(event.client_y()) - y).abs() <= 4.0
 }
 
-/// Tools that create strokes and therefore need a group and an anchor.
-fn tool_draws(tool: &str) -> bool {
-    matches!(tool, "pen" | "pencil" | "highlighter")
+pub(crate) const PENS: [(&str, &str, &str, (f32, (u8, u8, u8)), &str); 5] = [
+    (
+        "pen",
+        "pen",
+        "Fountain pen",
+        (2.5, (30, 58, 138)),
+        "M10 1 15 13v7H5v-7z",
+    ),
+    (
+        "pencil",
+        "pencil",
+        "Pencil",
+        (1.5, (71, 85, 105)),
+        "M10 1 15 20H5z",
+    ),
+    (
+        "marker",
+        "pen",
+        "Marker",
+        (6.0, (200, 62, 40)),
+        "M7 4l6-2 1 12 1 6H5l1-6z",
+    ),
+    (
+        "brush",
+        "pen",
+        "Brush",
+        (10.0, (15, 118, 110)),
+        "M10 0c3 6 4 12 4 20H6c0-8 1-14 4-20z",
+    ),
+    (
+        "highlighter",
+        "highlighter",
+        "Highlighter",
+        (14.0, (234, 179, 8)),
+        "M5 6l10-4 1 18H4z",
+    ),
+];
+
+fn pen(
+    tool: &str,
+) -> Option<&'static (
+    &'static str,
+    &'static str,
+    &'static str,
+    (f32, (u8, u8, u8)),
+    &'static str,
+)> {
+    PENS.iter().find(|pen| pen.0 == tool)
 }
 
-const DOCK_TOOLS: [(&str, &str); 5] = [
-    ("pen", "Pen"),
-    ("highlighter", "Highlighter"),
+pub(crate) fn tool_draws(tool: &str) -> bool {
+    pen(tool).is_some()
+}
+
+pub(crate) fn engine_tool(tool: &str) -> &str {
+    pen(tool).map_or(tool, |pen| pen.1)
+}
+
+const DOCK_TOOLS: [(&str, &str); 3] = [
     ("eraser", "Eraser"),
     ("lasso", "Lasso"),
     ("comment", "Comment"),
@@ -139,18 +190,14 @@ pub(crate) fn tool_brush(tool: &str) -> (f32, (u8, u8, u8)) {
                 .strip_prefix(&format!("{tool}|"))
                 .and_then(parse_brush)
         })
-        .unwrap_or(if tool == "highlighter" {
-            (14.0, (234, 179, 8))
-        } else {
-            (3.0, (31, 41, 55))
-        })
+        .unwrap_or_else(|| pen(tool).map_or((2.5, (30, 58, 138)), |pen| pen.3))
 }
 
 pub(crate) fn load_brush() -> (String, f32, (u8, u8, u8)) {
     let tool = local_storage()
         .and_then(|storage| storage.get_item(BRUSH_KEY).ok().flatten())
         .and_then(|value| value.split('|').next().map(str::to_string))
-        .filter(|tool| DOCK_TOOLS.iter().any(|(name, _)| name == tool))
+        .filter(|tool| tool_draws(tool) || DOCK_TOOLS.iter().any(|(name, _)| name == tool))
         .unwrap_or_else(|| "pen".into());
     let (width, color) = tool_brush(if tool_draws(&tool) { &tool } else { "pen" });
     (tool, width, color)
@@ -611,6 +658,37 @@ impl Driver {
         let canvas_tools = crate::canvas::TOOLS
             .iter()
             .filter(|(tool, _, _)| board || *tool != "connector");
+        let tray_pens = element(document, "div", "ink-pens");
+        for (tool, _, label, _, tip) in PENS {
+            let button = element(document, "button", "ink-pen");
+            for (key, value) in [
+                ("data-page-ink", "tool"),
+                ("data-tool", tool),
+                ("aria-label", label),
+                ("title", label),
+            ] {
+                button.set_attribute(key, value).unwrap();
+            }
+            let (width, (r, g, b)) = if inner.ink_tool == tool {
+                (inner.ink_brush_width, inner.ink_brush_color)
+            } else {
+                tool_brush(tool)
+            };
+            button
+                .set_attribute("style", &brush_style(&format!("{r},{g},{b}"), width))
+                .unwrap();
+            if inner.ink_tool == tool {
+                button
+                    .class_list()
+                    .add_1(if inner.ink_mode { "active" } else { "pen-tool" })
+                    .unwrap();
+            }
+            button.set_inner_html(&format!(
+                "<svg viewBox=\"0 0 20 56\" aria-hidden=\"true\"><path class=\"pen-tip\" d=\"{tip}\"/><rect class=\"pen-body\" x=\"4\" y=\"20\" width=\"12\" height=\"36\" rx=\"2\"/><rect class=\"pen-band\" x=\"4\" y=\"20\" width=\"12\" height=\"4\"/></svg>"
+            ));
+            tray_pens.append_child(&button).unwrap();
+        }
+        modes.append_child(&tray_pens).unwrap();
         for (tool, label) in DOCK_TOOLS
             .iter()
             .filter(|(tool, _)| !board || *tool != "comment")
@@ -656,32 +734,6 @@ impl Driver {
             "{},{},{}",
             inner.ink_brush_color.0, inner.ink_brush_color.1, inner.ink_brush_color.2
         );
-        let style_btn = element(document, "button", "ink-dock-style");
-        style_btn.set_attribute("data-page-ink", "style").unwrap();
-        style_btn
-            .set_attribute("aria-label", "Color and size")
-            .unwrap();
-        style_btn.set_attribute("title", "Color and size").unwrap();
-        style_btn
-            .set_attribute(
-                "aria-expanded",
-                if inner.ink_panel_open {
-                    "true"
-                } else {
-                    "false"
-                },
-            )
-            .unwrap();
-        style_btn
-            .set_attribute("style", &brush_style(&rgb, inner.ink_brush_width))
-            .unwrap();
-        if inner.ink_panel_open {
-            style_btn.class_list().add_1("open").unwrap();
-        }
-        style_btn
-            .append_child(&element(document, "span", "ink-style-chip"))
-            .unwrap();
-        dock.append_child(&style_btn).unwrap();
 
         dock.append_child(&element(document, "span", "ink-dock-sep"))
             .unwrap();
@@ -858,7 +910,9 @@ impl Driver {
         };
         let rgb = format!("{},{},{}", color.0, color.1, color.2);
         if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-            if let Ok(nodes) = document.query_selector_all(".ink-panel, .ink-dock-style") {
+            if let Ok(nodes) =
+                document.query_selector_all(&format!(".ink-panel, .ink-pen[data-tool=\"{tool}\"]"))
+            {
                 for index in 0..nodes.length() {
                     if let Some(node) = nodes
                         .item(index)

@@ -108,6 +108,7 @@ pub(crate) fn morph(
             }
             Some(current) if keep == Some(&current) => {
                 sync_attributes(&current, &node);
+                let _ = current.set_attribute(SIG, &sig(&node));
                 current
             }
             Some(current)

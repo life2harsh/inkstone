@@ -654,7 +654,7 @@ fn sidebar(ui: Ui) -> impl IntoView {
 fn switcher(ui: Ui) -> impl IntoView {
     let vault = ui.vault.get();
     let label = view! {
-        <span class="brand-mark">{svg("mark", "icon")}</span>
+        {cover(&vault.name, "brand-mark")}
         <span class="brand-text">
             <span class="brand-name vault-name">{vault.name}</span>
             <span class="workspace-name">{vault.detail}</span>
@@ -686,6 +686,18 @@ fn switcher(ui: Ui) -> impl IntoView {
     }
 }
 
+fn cover(name: &str, class: &'static str) -> impl IntoView + use<> {
+    let hue = name
+        .bytes()
+        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()))
+        % 360;
+    let initial = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or('I', |c| c.to_ascii_uppercase());
+    view! { <span class=class style=format!("--vh:{hue}") aria-hidden="true">{initial.to_string()}</span> }
+}
+
 pub(crate) fn vault_strip(ui: Ui) -> impl IntoView {
     move || {
         let vault = ui.vault.get();
@@ -699,7 +711,7 @@ pub(crate) fn vault_strip(ui: Ui) -> impl IntoView {
                         data-vault-action="switch"
                         data-workspace-id=item.id
                     >
-                        {svg(item.icon, "icon")}
+                        {cover(&item.name, "home-vault-cover")}
                         <span class="home-vault-name">{item.name}</span>
                     </button>
                 }

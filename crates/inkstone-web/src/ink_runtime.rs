@@ -76,7 +76,7 @@ impl InkRuntimeRegistry {
         };
         handle.set_read_only(read_only);
         if !read_only {
-            handle.set_tool(tool);
+            handle.set_tool(crate::page_driver::engine_tool(tool));
             handle.set_brush_width(brush_width);
             handle.set_brush_color(brush_color.0, brush_color.1, brush_color.2);
         }
@@ -232,7 +232,9 @@ impl InkRuntimeRegistry {
 
     pub fn set_tool(&mut self, block_id: BlockId, tool: &str) {
         if let Some(mounted) = self.handles.get_mut(&block_id) {
-            mounted.handle.set_tool(tool);
+            mounted
+                .handle
+                .set_tool(crate::page_driver::engine_tool(tool));
         }
     }
 

@@ -215,7 +215,7 @@ impl InkLayer {
         if self.read_only {
             return;
         }
-        self.handle.set_tool(tool);
+        self.handle.set_tool(crate::page_driver::engine_tool(tool));
         self.handle.set_brush_width(width);
         self.handle.set_brush_color(color.0, color.1, color.2);
     }

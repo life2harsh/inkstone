@@ -1508,7 +1508,7 @@ test('a finger draws on a touch phone and two fingers scroll the page', async ({
 test('the style panel sets ink color and a variable size that persists', async ({ page }) => {
   await createNote(page, 'Style.md', 'Style', 'Write beside this line.');
   await chooseInkTool(page);
-  await page.locator('.ink-dock-style').click();
+  await page.locator('.ink-pen.active').click();
   await expect(page.locator('.ink-panel')).toBeVisible();
   await page.locator('.ink-panel-color[data-color="124,58,237"]').click();
   await expect(page.locator('.ink-panel-color[data-color="124,58,237"]')).toHaveClass(/active/);
@@ -1522,7 +1522,7 @@ test('the style panel sets ink color and a variable size that persists', async (
   await page.reload();
   await openNote(page, 'Style.md', 'Style');
   await chooseInkTool(page);
-  await page.locator('.ink-dock-style').click();
+  await page.locator('.ink-pen.active').click();
   await expect(page.locator('.ink-size-value')).toHaveText('12');
   await expect(page.locator('.ink-panel-color[data-color="124,58,237"]')).toHaveClass(/active/);
 });
@@ -1530,7 +1530,7 @@ test('the style panel sets ink color and a variable size that persists', async (
 test('the style panel picks any color, like bright yellow', async ({ page }) => {
   await createNote(page, 'AnyColor.md', 'Any color', 'Write beside this line.');
   await chooseInkTool(page);
-  await page.locator('.ink-dock-style').click();
+  await page.locator('.ink-pen.active').click();
   await page.getByLabel('Any color').fill('#ffee00');
   await expect(page.locator('.ink-panel-custom')).toHaveClass(/active/);
   await expect(page.locator('.ink-panel-color.active')).toHaveCount(1);
@@ -1541,7 +1541,7 @@ test('the style panel picks any color, like bright yellow', async ({ page }) => 
   await page.reload();
   await openNote(page, 'AnyColor.md', 'Any color');
   await chooseInkTool(page);
-  await page.locator('.ink-dock-style').click();
+  await page.locator('.ink-pen.active').click();
   await expect(page.getByLabel('Any color')).toHaveValue('#ffee00');
   await expect(page.locator('.ink-panel-custom')).toHaveClass(/active/);
   expect(page.__browserErrors).toEqual([]);
