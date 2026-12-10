@@ -1,19 +1,34 @@
 use crate::{
-    AccountTokenFlow, AuthPhase, DriverInner, theme, ui::Ui, vaults::MAX_GUEST_NAME_CHARS,
+    AccountTokenFlow, AuthPhase, DriverInner, icons::svg, theme, ui::Ui,
+    vaults::MAX_GUEST_NAME_CHARS,
 };
 use leptos::prelude::*;
 
 #[derive(Clone, PartialEq)]
 enum Screen {
     Unavailable(String),
-    Guest { name: String, busy: bool },
-    Token { reset: bool },
-    Owner { busy: bool },
+    Guest {
+        name: String,
+        busy: bool,
+    },
+    Token {
+        reset: bool,
+    },
+    Owner {
+        busy: bool,
+    },
     Checking,
-    SignedOut { invite: bool },
+    SignedOut {
+        invite: bool,
+        creating: bool,
+        open: bool,
+    },
     AwaitingKey,
     FirstVault,
-    Unlock { envelope: bool, recovering: bool },
+    Unlock {
+        envelope: bool,
+        recovering: bool,
+    },
 }
 
 #[derive(Clone, PartialEq)]
@@ -51,6 +66,8 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Option<Auth> {
             AuthPhase::Checking => Screen::Checking,
             AuthPhase::SignedOut => Screen::SignedOut {
                 invite: inner.pending_invite.is_some(),
+                creating: inner.signup_mode != inner.pending_invite.is_some(),
+                open: inner.open_signup,
             },
             AuthPhase::AwaitingKey => Screen::AwaitingKey,
             AuthPhase::ChooseFirstVault => Screen::FirstVault,
@@ -85,24 +102,73 @@ fn input(
     view! { <input class=class type=kind autocomplete=autocomplete placeholder=label aria-label=label /> }
 }
 
+fn field(
+    class: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    autocomplete: &'static str,
+    help: &'static str,
+    value: String,
+) -> impl IntoView {
+    let help_id = format!("{class}-help");
+    view! {
+        <div class="auth-field">
+            <label for=class>{label}</label>
+            <input
+                id=class
+                class=class
+                type=kind
+                autocomplete=autocomplete
+                data-focus-key=class
+                aria-describedby=(!help.is_empty()).then(|| help_id.clone())
+                prop:value=value
+            />
+            {(!help.is_empty()).then(|| view! { <p id=help_id class="auth-help">{help}</p> })}
+        </div>
+    }
+}
+
 fn logout() -> impl IntoView {
     view! { <button class="logout-btn text-btn">"Sign out"</button> }
 }
 
-fn recovery_ceremony(ui: Ui) -> impl IntoView {
+fn account_step(ui: Ui, step: impl IntoView) -> impl IntoView {
+    let key = pick(ui, |auth| auth.recovery.is_some());
+    view! {
+        <div class="auth-step" hidden=move || key.get().unwrap_or(false)>
+            <p class="onboarding-step">"Step 1 of 2 · Your account"</p>
+            {step}
+        </div>
+    }
+}
+
+fn recovery_ceremony(ui: Ui, finish: &'static str, name_vault: bool) -> impl IntoView {
     let key = pick(ui, |auth| auth.recovery.clone());
     move || {
         key.get().flatten().map(|key| view! {
-            <section class="recovery-ceremony">
-                <p class="settings-warning">
-                    "This is the only way back to your notes if you forget your password. Keep it somewhere safe."
+            <section class="recovery-ceremony" aria-labelledby="recovery-title">
+                <p class="onboarding-step">"Step 2 of 2 · Recovery"</p>
+                <h2 id="recovery-title">"Save your recovery key"</h2>
+                <p class="auth-help">
+                    "If you forget your password, this key is the only way back into your notes. Nobody can reset it for you, not even the server."
                 </p>
-                <textarea class="recovery-key-output" readonly aria-label="Account recovery key" prop:value=key></textarea>
-                <button class="copy-recovery-key-btn secondary-btn">"Copy recovery key"</button>
-                <label>
+                <textarea class="recovery-key-output" readonly rows="2" aria-label="Account recovery key" data-focus-key="recovery-key" prop:value=key></textarea>
+                <div class="recovery-actions">
+                    <button type="button" class="copy-recovery-key-btn secondary-btn">{svg("copy", "icon")}"Copy"</button>
+                    <button type="button" class="download-recovery-key-btn secondary-btn">{svg("download", "icon")}"Download"</button>
+                </div>
+                <label class="recovery-check">
                     <input class="recovery-confirmation" type="checkbox" />
-                    " I saved and verified this recovery key"
+                    <span>"I saved my recovery key somewhere safe"</span>
                 </label>
+                {name_vault.then(|| view! {
+                    <div class="auth-field">
+                        <label for="first-vault-name">"Name your first vault"</label>
+                        <input id="first-vault-name" class="first-vault-name" maxlength="200" autocomplete="off" placeholder="My vault" />
+                        <p class="auth-help">"A vault holds notes, folders and people. You can add more later."</p>
+                    </div>
+                })}
+                <button type="button" class=finish>"Finish setup"</button>
             </section>
         })
     }
@@ -174,59 +240,77 @@ fn screen(ui: Ui, screen: Screen) -> AnyView {
             <p class="auth-status loading-status" role="status">"Setting things up…"</p>
         }
         .into_any(),
-        Screen::Owner { busy: false } => {
-            let fields = [
-                ("owner-email", "Email", "email", "email", ""),
-                ("owner-password", "Password", "password", "new-password", "At least 12 characters."),
-                ("owner-password-confirmation", "Confirm password", "password", "new-password", ""),
-            ]
-            .map(|(id, label, kind, autocomplete, help)| {
-                let value = (id == "owner-email").then(|| email_value(ui));
-                let help_id = format!("{id}-help");
-                view! {
-                    <div class="auth-field">
-                        <label for=id>{label}</label>
-                        <input
-                            id=id
-                            class=id
-                            type=kind
-                            autocomplete=autocomplete
-                            aria-describedby=(!help.is_empty()).then(|| help_id.clone())
-                            prop:value=value.unwrap_or_default()
-                        />
-                        {(!help.is_empty()).then(|| view! { <p id=help_id class="auth-help">{help}</p> })}
-                    </div>
-                }
-            });
-            view! {
-                <h2>"Create your account"</h2>
-                <p class="auth-subtitle">
-                    "Your password also locks your notes. It never leaves this device, so the server can't read them."
+        Screen::Owner { busy: false } => view! {
+            <h2>"Set up your Inkstone"</h2>
+            <p class="auth-subtitle">
+                "You're the owner of this server. Your password also locks your notes; it never leaves this device."
+            </p>
+            {account_step(ui, view! {
+                {field("owner-email", "Email", "email", "email", "", email_value(ui))}
+                {field("owner-password", "Password", "password", "new-password", "At least 12 characters. A short sentence is easy to remember.", String::new())}
+                {field("owner-password-confirmation", "Confirm password", "password", "new-password", "", String::new())}
+                <button class="owner-setup-btn">"Continue"</button>
+            })}
+            {recovery_ceremony(ui, "owner-setup-btn onboarding-finish-btn", true)}
+        }
+        .into_any(),
+        Screen::Checking => view! { <p class="auth-status" role="status">"Opening your notes…"</p> }.into_any(),
+        Screen::SignedOut { invite, creating, open } => {
+            let toggle = (invite || open).then(|| view! {
+                <p class="auth-switch">
+                    {if creating { "Already have an account?" } else { "New here?" }}
+                    " "
+                    <button type="button" class="auth-mode-btn text-btn">
+                        {if creating { "Sign in" } else { "Create an account" }}
+                    </button>
                 </p>
-                {fields.into_iter().collect_view()}
-                <button class="owner-setup-btn">"Create account"</button>
-                {recovery_ceremony(ui)}
+            });
+            let heading = match (invite, creating) {
+                (true, _) => "Accept workspace invitation",
+                (false, true) => "Create your account",
+                (false, false) => "Welcome back",
+            };
+            let intro = match (invite, creating) {
+                (true, true) => "Create an account with the email the invitation was sent to.",
+                (true, false) => "Sign in with the email the invitation was sent to.",
+                (false, true) => "Your password also locks your notes. It never leaves this device, so the server can't read them.",
+                (false, false) => "Sign in to open your notes.",
+            };
+            let fields = view! {
+                {field("auth-email", "Email", "email", "email", "", email_value(ui))}
+                {field(
+                    "auth-password",
+                    "Password",
+                    "password",
+                    if creating { "new-password" } else { "current-password" },
+                    if creating { "At least 12 characters. A short sentence is easy to remember." } else { "" },
+                    String::new(),
+                )}
+                {creating.then(|| field("auth-password-confirmation", "Confirm password", "password", "new-password", "", String::new()))}
+            };
+            let body = if creating {
+                account_step(ui, view! {
+                    {fields}
+                    <button class="auth-register-btn">{if invite { "Register and accept" } else { "Continue" }}</button>
+                })
+                .into_any()
+            } else {
+                view! {
+                    {fields}
+                    <button class="auth-login-btn">"Sign in"</button>
+                    <button class="request-password-reset-btn text-btn">"Forgot your password?"</button>
+                }
+                .into_any()
+            };
+            view! {
+                <h2>{heading}</h2>
+                <p class=if invite { "invite-notice" } else { "auth-subtitle" }>{intro}</p>
+                {body}
+                {creating.then(|| recovery_ceremony(ui, "auth-register-btn onboarding-finish-btn", !invite))}
+                {toggle}
             }
             .into_any()
         }
-        Screen::Checking => view! { <p class="auth-status" role="status">"Opening your notes…"</p> }.into_any(),
-        Screen::SignedOut { invite } => view! {
-            {invite.then(|| view! {
-                <h2>"Accept workspace invitation"</h2>
-                <p class="invite-notice">"Sign up with the invited email, or sign in to join."</p>
-            })}
-            <label for="auth-email">"Email"</label>
-            <input id="auth-email" class="auth-email" type="email" autocomplete="email" />
-            <label for="auth-password">"Password"</label>
-            <input id="auth-password" class="auth-password" type="password" autocomplete="current-password" />
-            {recovery_ceremony(ui)}
-            <div class="auth-actions">
-                <button class="auth-login-btn">"Sign in"</button>
-                {invite.then(|| view! { <button class="auth-register-btn secondary-btn">"Register and accept"</button> })}
-            </div>
-            <button class="request-password-reset-btn text-btn">"Forgot your password?"</button>
-        }
-        .into_any(),
         Screen::FirstVault => view! {
             <h2>"Set up your first vault"</h2>
             <p class="auth-help">"You can make more vaults later, each with its own choice."</p>
@@ -288,13 +372,18 @@ pub(crate) fn view(ui: Ui) -> impl IntoView {
         Some(view! {
             <main class="auth-shell">
                 <section class="auth-card">
-                    <h1>"Inkstone"</h1>
-                    <p class="auth-subtitle">"Notes, ink and ideas, on one page."</p>
+                    <header class="auth-brand">
+                        <span class="brand-mark">{svg("mark", "icon")}</span>
+                        <h1>"Inkstone"</h1>
+                    </header>
+                    <p class="auth-tagline">"Notes, ink and ideas on one page, encrypted end to end."</p>
                     {screen(ui, current)}
                     {move || error.get().flatten().map(|text| view! { <p class="auth-error" role="alert">{text}</p> })}
                     {move || notice.get().flatten().map(|text| view! { <p class="auth-status" role="status">{text}</p> })}
-                    <p class="theme-control-label">"Appearance"</p>
-                    {theme::control("theme-control auth-theme-control")}
+                    <footer class="auth-footer">
+                        <span class="theme-control-label">"Appearance"</span>
+                        {theme::control("theme-control auth-theme-control")}
+                    </footer>
                 </section>
             </main>
         })

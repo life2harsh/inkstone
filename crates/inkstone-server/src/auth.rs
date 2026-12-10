@@ -415,6 +415,7 @@ mod tests {
                 smtp_password: None,
                 smtp_from_email: None,
                 email_optional: false,
+                open_signup: false,
                 allowed_origins: Vec::new(),
                 session_ttl_hours: 24,
                 cookie_secure: false,

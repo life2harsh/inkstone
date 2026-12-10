@@ -417,6 +417,31 @@ pub(crate) fn snapshot(inner: &DriverInner, tag: Option<&str>) -> Home {
     }
 }
 
+pub(crate) fn new_note() {
+    let driver = crate::ui::driver();
+    let name = {
+        let inner = driver.0.borrow();
+        if inner.client_state.has_pending_intent() {
+            return;
+        }
+        (1..)
+            .map(|n| match n {
+                1 => "Untitled".to_string(),
+                n => format!("Untitled {n}"),
+            })
+            .find(|name| {
+                let path = format!("{name}.md");
+                !inner
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path.as_str() == path)
+            })
+            .unwrap_or_default()
+    };
+    state().create.set(None);
+    driver.create_file(&name);
+}
+
 fn open(path: &str) -> impl Fn(web_sys::MouseEvent) + 'static {
     let path = path.to_string();
     move |_| crate::ui::driver().select_entry(&path)
@@ -434,18 +459,7 @@ fn page(ui: Ui, home: Home) -> AnyView {
                 <p class="home-stats">{home.stats.clone()}</p>
             </div>
             {home.can_edit.then(|| view! {
-                <button
-                    class="home-new-btn"
-                    on:click=|_| {
-                        let driver = crate::ui::driver();
-                        if driver.0.borrow().client_state.has_pending_intent() {
-                            return;
-                        }
-                        state().create.set(Some(Create::default()));
-                        driver.0.borrow_mut().sidebar_open = true;
-                        driver.render();
-                    }
-                >
+                <button class="home-new-btn" on:click=|_| new_note()>
                     {svg("plus", "icon")}
                     <span>"New note"</span>
                 </button>
@@ -457,8 +471,26 @@ fn page(ui: Ui, home: Home) -> AnyView {
             <section class="home" aria-label="Home">
                 {head}
                 <div class="home-empty">
-                    <h2>"Nothing here yet"</h2>
-                    <p>"Start a note to write, sketch, or plan. Everything you make shows up here."</p>
+                    <span class="home-empty-mark">{svg("pen", "icon")}</span>
+                    <h2>"A blank page, ready for anything"</h2>
+                    <p>"Type, sketch with a pen, or drop in an image or PDF. Notes you make show up here."</p>
+                    {home.can_edit.then(|| view! {
+                        <div class="home-empty-actions">
+                            <button class="primary-btn" on:click=|_| new_note()>
+                                {svg("plus", "icon")}
+                                "Write your first note"
+                            </button>
+                            <button class="secondary-btn" on:click=|_| {
+                                state().create.set(Some(Create { folder: true, parent: None }));
+                                let driver = crate::ui::driver();
+                                driver.0.borrow_mut().sidebar_open = true;
+                                driver.render();
+                            }>
+                                {svg("folder-plus", "icon")}
+                                "New folder"
+                            </button>
+                        </div>
+                    })}
                 </div>
             </section>
         }

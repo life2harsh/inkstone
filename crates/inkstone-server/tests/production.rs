@@ -16,6 +16,7 @@ use inkstone_core::protocol::{
     TransferOwnershipRequest, UpdateDocPathProjectionRequest, UpdateMemberRoleRequest,
     WorkspaceKeyEnvelopeResponse, WorkspaceResponse,
 };
+use inkstone_server::config::Config;
 use reqwest::header::{COOKIE, ORIGIN, SET_COOKIE};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -2257,4 +2258,64 @@ async fn guests_join_an_editable_link_and_work_only_in_that_vault() {
             .await
             .unwrap();
     assert_eq!(leftover, 0);
+}
+
+#[tokio::test]
+async fn self_service_signup_follows_operator_setting() {
+    let signup = |base: String, email: &'static str| async move {
+        client()
+            .post(format!("{base}/api/auth/signup"))
+            .json(&registration(email, Uuid::new_v4()))
+            .send()
+            .await
+            .unwrap()
+    };
+    let config = |base: String| async move {
+        client()
+            .get(format!("{base}/api/auth/config"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["open_signup"]
+            .as_bool()
+    };
+
+    let (base, _pool) = setup_production().await;
+    assert_eq!(config(base.clone()).await, Some(false));
+    assert_eq!(signup(base, "walk-in@example.com").await.status(), 403);
+
+    let (base, pool) = setup_production_with(Config {
+        open_signup: true,
+        ..production_config()
+    })
+    .await;
+    assert_eq!(config(base.clone()).await, Some(true));
+    assert_eq!(
+        signup(base.clone(), "early@example.com").await.status(),
+        409
+    );
+    owner_setup_register(&base, &pool, "owner@example.com", Uuid::new_v4()).await;
+    let created = signup(base.clone(), "Walk-In@Example.com").await;
+    assert_eq!(created.status(), 200);
+    assert!(created.headers().get(SET_COOKIE).is_some());
+    let user: AuthUserResponse = created.json().await.unwrap();
+    assert_eq!(user.email, "walk-in@example.com");
+    assert_eq!(
+        signup(base.clone(), "walk-in@example.com").await.status(),
+        409
+    );
+    let login = client()
+        .post(format!("{base}/api/auth/login"))
+        .json(&LoginRequest {
+            email: "walk-in@example.com".into(),
+            password: PASSWORD.into(),
+            device_id: Uuid::new_v4(),
+            device_name: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
 }

@@ -129,6 +129,9 @@ features = [
     "CryptoKey",
     "AesGcmParams",
     "AesKeyGenParams",
+    "ShadowRoot",
+    "ShadowRootInit",
+    "ShadowRootMode",
 ]
 
 [package.metadata.wasm-pack.profile.profiling]

@@ -67,7 +67,7 @@ async function submitWithRecovery(page, button) {
   if (await confirmation.isVisible()) {
     recoveryKey = await page.locator('.recovery-key-output').inputValue();
     await confirmation.check();
-    await page.getByRole('button', { name: button }).click();
+    await page.locator('.onboarding-finish-btn').click();
   }
   return recoveryKey;
 }
@@ -89,7 +89,7 @@ test.describe('Live mode and accounts', () => {
     await expect(owner.locator('.owner-email')).toHaveValue(ownerEmail);
     await owner.locator('.owner-password').fill(ownerPassword);
     await owner.locator('.owner-password-confirmation').fill(ownerPassword);
-    ownerRecoveryKey = await submitWithRecovery(owner, 'Create account');
+    ownerRecoveryKey = await submitWithRecovery(owner, 'Continue');
     await expect(owner.locator('.explorer-new-btn')).toBeVisible({ timeout: 20_000 });
 
     const path = `Live ${suffix}/Board.md`;

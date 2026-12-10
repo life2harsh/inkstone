@@ -85,6 +85,12 @@ does not recover the vault. Passphrase and generated recovery-key methods wrap
 the account vault key on the client; the server stores only versioned opaque
 envelopes, nonces, and AAD metadata.
 
+`INKSTONE_SIGNUP` chooses how people join. `invite` (the default) keeps the
+instance invite-only. `open` lets anyone create an account at
+`/api/auth/signup` once the owner exists; keys are still derived on the client
+and every new account goes through the recovery-key step. Signups are rate
+limited per client and email.
+
 ### Local full stack
 
 ```bash
