@@ -15,6 +15,7 @@ pub struct MissingNoteRequest {
 
 mod api;
 mod auth;
+mod canvas;
 mod comments;
 mod crypto;
 pub mod explorer;
@@ -688,6 +689,7 @@ pub struct DriverInner {
     pub ink_brush_width: f32,
     pub ink_brush_color: (u8, u8, u8),
     pub ink_panel_open: bool,
+    pub canvas_tray_open: bool,
     pub expanded_ink_block: Option<BlockId>,
     /// Markdown or Math block currently shown as source on the page surface.
     pub editing_block: Option<BlockId>,
@@ -761,6 +763,7 @@ pub struct DriverInner {
     invitation_generation: u64,
     discovery_in_flight: bool,
     locally_new_docs: HashSet<DocId>,
+    new_boards: HashSet<DocId>,
     ink_save_tracker: InkSaveTracker,
     composing_text_target: Option<TextTarget>,
     pending_relative_selection: Option<(RelativeSelection, String, i32, i32)>,
@@ -870,6 +873,7 @@ impl Driver {
                 ink_brush_width: saved_brush.1,
                 ink_brush_color: saved_brush.2,
                 ink_panel_open: false,
+                canvas_tray_open: false,
                 expanded_ink_block: None,
                 editing_block: None,
                 ink_mode: false,
@@ -936,6 +940,7 @@ impl Driver {
                 invitation_generation: 0,
                 discovery_in_flight: false,
                 locally_new_docs: HashSet::new(),
+                new_boards: HashSet::new(),
                 ink_save_tracker: InkSaveTracker::default(),
                 composing_text_target: None,
                 pending_relative_selection: None,
@@ -1563,6 +1568,9 @@ impl Driver {
                 Ok(()) => match ws.set_doc_id(&path_str, doc_id.0).await {
                     Ok(()) => {
                         this.0.borrow_mut().locally_new_docs.insert(doc_id);
+                        if create.board {
+                            this.0.borrow_mut().new_boards.insert(doc_id);
+                        }
                         if let Err(error) =
                             this.associate_active_path(&path_str, Some(doc_id)).await
                         {
@@ -8477,13 +8485,28 @@ impl Driver {
                             }
                             this.complete_pending_recent(doc_id);
 
-                            let should_add_welcome = {
+                            let (should_add_welcome, board) = {
                                 let mut inner = this.0.borrow_mut();
                                 let known_local_new = inner.locally_new_docs.remove(&doc_id);
-                                inner.client_state.view_doc().blocks.is_empty()
-                                    && (inner.local_mode || known_local_new)
+                                let board = inner.new_boards.remove(&doc_id);
+                                (
+                                    inner.client_state.view_doc().blocks.is_empty()
+                                        && (inner.local_mode || known_local_new),
+                                    board,
+                                )
                             };
-                            if should_add_welcome {
+                            if should_add_welcome && board {
+                                this.dispatch(ClientEvent::LocalIntent {
+                                    op: DocumentOp::SetMetadata {
+                                        key: inkstone_core::KIND_KEY.into(),
+                                        value: Some(inkstone_core::BOARD_KIND.into()),
+                                    },
+                                    update_id: UpdateId::new_v4(),
+                                    applied_at_ms: js_sys::Date::now() as i64,
+                                });
+                                this.clear_history();
+                                this.render();
+                            } else if should_add_welcome {
                                 let update_id = UpdateId::new_v4();
                                 let applied_at_ms = js_sys::Date::now() as i64;
                                 let block_id = BlockId::new_v4();
@@ -9661,14 +9684,24 @@ impl Driver {
                 let page_editable = can_edit_workspace
                     && inner.document_mode == DocumentMode::Edit
                     && document_ready(&inner);
-                self.render_page_surface(
-                    &document,
-                    &editor_container,
-                    &inner,
-                    &view_doc,
-                    selected_path.as_deref().unwrap_or(""),
-                    page_editable,
-                );
+                if view_doc.is_board() {
+                    self.render_board(
+                        &document,
+                        &editor_container,
+                        &inner,
+                        &view_doc,
+                        page_editable,
+                    );
+                } else {
+                    self.render_page_surface(
+                        &document,
+                        &editor_container,
+                        &inner,
+                        &view_doc,
+                        selected_path.as_deref().unwrap_or(""),
+                        page_editable,
+                    );
+                }
                 if page_editable && !client_state.errors().is_empty() {
                     let error_list = document.create_element("div").unwrap();
                     error_list.set_class_name("error-list");

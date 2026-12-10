@@ -46,6 +46,7 @@ struct Row {
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct Create {
     pub folder: bool,
+    pub board: bool,
     pub parent: Option<String>,
 }
 
@@ -824,11 +825,12 @@ fn recent_item(ui: Ui, path: String) -> impl IntoView {
 }
 
 fn explorer_actions(ui: Ui) -> impl IntoView {
-    let start = move |folder: bool| {
+    let start = move |folder: bool, board: bool| {
         move |_: web_sys::MouseEvent| {
             if folder || !driver().0.borrow().client_state.has_pending_intent() {
                 ui.create.set(Some(Create {
                     folder,
+                    board,
                     parent: None,
                 }));
             }
@@ -841,16 +843,25 @@ fn explorer_actions(ui: Ui) -> impl IntoView {
                 aria-label="New file"
                 title="New file"
                 data-focus-key="new-file"
-                on:click=start(false)
+                on:click=start(false, false)
             >
                 {svg("file-plus", "icon")}
+            </button>
+            <button
+                class="explorer-new-board-btn"
+                aria-label="New board"
+                title="New board"
+                data-focus-key="new-board"
+                on:click=start(false, true)
+            >
+                {svg("board", "icon")}
             </button>
             <button
                 class="explorer-new-folder-btn"
                 aria-label="New folder"
                 title="New folder"
                 data-focus-key="new-folder"
-                on:click=start(true)
+                on:click=start(true, false)
             >
                 {svg("folder-plus", "icon")}
             </button>
@@ -975,8 +986,8 @@ fn tree(ui: Ui) -> impl IntoView {
     });
     view! {
         {move || {
-            let folder = ui.create.with(|create| create.as_ref().map(|create| create.folder));
-            folder.filter(|_| ui.can_edit.get()).map(|folder| create_row(ui, folder))
+            let kind = ui.create.with(|create| create.as_ref().map(|create| (create.folder, create.board)));
+            kind.filter(|_| ui.can_edit.get()).map(|(folder, board)| create_row(ui, folder, board))
         }}
         <For each=move || rows.get() key=Clone::clone let:row>
             {if row.folder { folder_row(ui, row).into_any() } else { file_row(ui, row).into_any() }}
@@ -994,13 +1005,13 @@ fn autofocus() -> NodeRef<html::Input> {
     input
 }
 
-fn create_row(ui: Ui, folder: bool) -> impl IntoView {
+fn create_row(ui: Ui, folder: bool, board: bool) -> impl IntoView {
     view! {
         <div class="explorer-create-row">
             <input
                 node_ref=autofocus()
                 class="explorer-create-input"
-                placeholder=if folder { "Folder name" } else { "filename.md" }
+                placeholder=if folder { "Folder name" } else if board { "Board name" } else { "filename.md" }
                 aria-label="New file path"
                 on:keydown=move |event: web_sys::KeyboardEvent| {
                     match event.key().as_str() {
@@ -1059,8 +1070,8 @@ fn folder_row(ui: Ui, row: Row) -> impl IntoView {
                         expanded.insert(create.clone());
                     });
                     ui.create.set(Some(Create {
-                        folder: false,
                         parent: Some(create.clone()),
+                        ..Create::default()
                     }));
                 }
             >

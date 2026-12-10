@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+use crate::canvas::{CanvasItem, ItemPatch, apply_item_op};
 use crate::document::{
     AnchorTarget, BlockContent, Comment, DocumentBlock, INK_COLLABORATION_VERSION, InkAnchor,
     InkCollaborationState, InkstoneDocument, PAGE_INK_LAYER_VERSION, PageInkLayer,
 };
-use crate::ids::{BlockId, CommentId, DocId, InkGroupId, UpdateId};
+use crate::ids::{BlockId, CommentId, DocId, InkGroupId, ItemId, UpdateId};
 use crate::text_crdt::{CollaborativeTextUpdate, TextTarget};
 
 pub const DOCUMENT_UPDATE_VERSION: u32 = 1;
@@ -129,6 +130,22 @@ pub enum DocumentOp {
 
     #[serde(rename = "delete_comment")]
     DeleteComment { comment_id: CommentId },
+
+    #[serde(rename = "put_items")]
+    PutItems {
+        items: std::collections::BTreeMap<ItemId, CanvasItem>,
+    },
+
+    #[serde(rename = "patch_items")]
+    PatchItems {
+        patches: std::collections::BTreeMap<ItemId, ItemPatch>,
+    },
+
+    #[serde(rename = "delete_items")]
+    DeleteItems { ids: Vec<ItemId> },
+
+    #[serde(rename = "set_metadata")]
+    SetMetadata { key: String, value: Option<String> },
 }
 
 impl DocumentOp {
@@ -144,7 +161,11 @@ impl DocumentOp {
             | DocumentOp::AddComment { .. }
             | DocumentOp::EditComment { .. }
             | DocumentOp::ResolveComment { .. }
-            | DocumentOp::DeleteComment { .. } => DOCUMENT_UPDATE_V2_VERSION,
+            | DocumentOp::DeleteComment { .. }
+            | DocumentOp::PutItems { .. }
+            | DocumentOp::PatchItems { .. }
+            | DocumentOp::DeleteItems { .. }
+            | DocumentOp::SetMetadata { .. } => DOCUMENT_UPDATE_V2_VERSION,
             _ => DOCUMENT_UPDATE_VERSION,
         }
     }
@@ -207,6 +228,9 @@ pub enum ApplyError {
 
     #[error("invalid comment: {0}")]
     InvalidComment(&'static str),
+
+    #[error("invalid canvas item: {0}")]
+    InvalidItem(String),
 }
 
 pub const MAX_COMMENT_LEN: usize = 10_000;
@@ -310,6 +334,12 @@ pub fn apply_update(doc: &mut InkstoneDocument, update: DocumentUpdate) -> Resul
         | DocumentOp::ResolveComment { .. }
         | DocumentOp::DeleteComment { .. }) => {
             apply_comment(doc, op, update.applied_at_ms, true)?;
+        }
+        op @ (DocumentOp::PutItems { .. }
+        | DocumentOp::PatchItems { .. }
+        | DocumentOp::DeleteItems { .. }
+        | DocumentOp::SetMetadata { .. }) => {
+            apply_item_op(doc, op, true)?;
         }
     }
 
@@ -823,6 +853,18 @@ pub fn sequenced_replay(doc: &mut InkstoneDocument, update: DocumentUpdate) -> R
                 },
             }
         }
+        op @ (DocumentOp::PutItems { .. }
+        | DocumentOp::PatchItems { .. }
+        | DocumentOp::DeleteItems { .. }
+        | DocumentOp::SetMetadata { .. }) => match apply_item_op(doc, op, false) {
+            Ok(0) => ReplayOutcome::Applied,
+            Ok(skipped) => ReplayOutcome::Adjusted {
+                reason: format!("skipped {skipped} canvas changes"),
+            },
+            Err(error) => ReplayOutcome::Fatal {
+                reason: error.to_string(),
+            },
+        },
     }
 }
 

@@ -13,6 +13,7 @@ use inkstone_core::{INK_PRESENCE_VERSION, InkPresencePayload, PageInkUpdate, Tex
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
+use crate::canvas::CanvasHost;
 use crate::icons;
 use crate::page_surface::{PAGE_PRESENCE_BLOCK, PageSurface};
 use crate::page_touch;
@@ -236,6 +237,10 @@ fn event_element(event: &web_sys::Event) -> Option<web_sys::Element> {
         .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
 }
 
+fn in_canvas(event: &web_sys::Event) -> bool {
+    event_element(event).is_some_and(|element| closest(&element, "[data-canvas-host]").is_some())
+}
+
 fn closest(element: &web_sys::Element, selector: &str) -> Option<web_sys::Element> {
     element.closest(selector).ok().flatten()
 }
@@ -434,6 +439,13 @@ impl Driver {
             surface.append_child(&insert).unwrap();
         }
 
+        let canvas = element(document, "div", "page-canvas");
+        canvas.set_attribute("data-canvas-host", "page").unwrap();
+        canvas
+            .set_attribute("data-doc-id", &view_doc.id.to_string())
+            .unwrap();
+        surface.append_child(&canvas).unwrap();
+
         let tail = element(document, "div", "page-tail");
         tail.set_attribute("data-page-tail", "").unwrap();
         if editable && view_doc.blocks.is_empty() {
@@ -530,11 +542,34 @@ impl Driver {
         textarea.into()
     }
 
+    pub(crate) fn render_board(
+        &self,
+        document: &web_sys::Document,
+        container: &web_sys::Element,
+        inner: &DriverInner,
+        view_doc: &InkstoneDocument,
+        editable: bool,
+    ) {
+        let host = element(document, "div", "board-host");
+        host.set_attribute("data-canvas-host", "board").unwrap();
+        host.set_attribute("data-doc-id", &view_doc.id.to_string())
+            .unwrap();
+        host.set_attribute("role", "application").unwrap();
+        host.set_attribute("aria-label", "Board").unwrap();
+        container.append_child(&host).unwrap();
+        if editable {
+            container
+                .append_child(&self.render_ink_dock(document, inner))
+                .unwrap();
+        }
+    }
+
     fn render_ink_dock(
         &self,
         document: &web_sys::Document,
         inner: &DriverInner,
     ) -> web_sys::Element {
+        let board = inner.client_state.effective_view_doc().is_board();
         let wrap = element(document, "div", "ink-dock-wrap");
         let dock = element(document, "div", "ink-dock");
         dock.set_attribute("role", "toolbar").unwrap();
@@ -542,27 +577,78 @@ impl Driver {
 
         let modes = element(document, "div", "ink-dock-modes");
         let type_btn = element(document, "button", "ink-dock-btn");
-        type_btn.set_attribute("data-page-ink", "type").unwrap();
-        icons::icon_button_content(document, &type_btn, "type", "Type");
-        type_btn
-            .set_attribute("title", "Type: click and type. Pick a pen to draw")
-            .unwrap();
-        if !inner.ink_mode {
-            type_btn.class_list().add_1("active").unwrap();
+        if board {
+            type_btn.set_attribute("data-page-ink", "tool").unwrap();
+            type_btn.set_attribute("data-tool", "select").unwrap();
+            icons::icon_button_content(document, &type_btn, "pointer", "Select");
+            if !inner.ink_mode || inner.ink_tool == "select" {
+                type_btn.class_list().add_1("active").unwrap();
+            }
+        } else {
+            type_btn.set_attribute("data-page-ink", "type").unwrap();
+            icons::icon_button_content(document, &type_btn, "type", "Type");
+            type_btn
+                .set_attribute("title", "Type: click and type. Pick a pen to draw")
+                .unwrap();
+            if !inner.ink_mode {
+                type_btn.class_list().add_1("active").unwrap();
+            }
         }
         modes.append_child(&type_btn).unwrap();
-        for (tool, label) in DOCK_TOOLS {
+        let tool_button = |tool: &str, glyph: &str, label: &str| {
             let button = element(document, "button", "ink-dock-btn");
             button.set_attribute("data-page-ink", "tool").unwrap();
             button.set_attribute("data-tool", tool).unwrap();
-            icons::icon_button_content(document, &button, tool, label);
+            icons::icon_button_content(document, &button, glyph, label);
             if inner.ink_tool == tool {
                 button
                     .class_list()
                     .add_1(if inner.ink_mode { "active" } else { "pen-tool" })
                     .unwrap();
             }
-            modes.append_child(&button).unwrap();
+            button
+        };
+        let canvas_tools = crate::canvas::TOOLS
+            .iter()
+            .filter(|(tool, _, _)| board || *tool != "connector");
+        for (tool, label) in DOCK_TOOLS
+            .iter()
+            .filter(|(tool, _)| !board || *tool != "comment")
+        {
+            modes.append_child(&tool_button(tool, tool, label)).unwrap();
+        }
+        let tray = element(document, "div", "ink-panel canvas-tray");
+        for (tool, glyph, label) in canvas_tools {
+            let parent = if board { &modes } else { &tray };
+            parent
+                .append_child(&tool_button(tool, glyph, label))
+                .unwrap();
+        }
+        if !board {
+            let current = crate::canvas::TOOLS
+                .iter()
+                .find(|(tool, _, _)| inner.ink_mode && inner.ink_tool == *tool);
+            let add = element(document, "button", "ink-dock-btn");
+            add.set_attribute("data-page-ink", "tray").unwrap();
+            add.set_attribute(
+                "aria-expanded",
+                if inner.canvas_tray_open {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .unwrap();
+            icons::icon_button_content(
+                document,
+                &add,
+                current.map_or("plus", |tool| tool.1),
+                "Add",
+            );
+            if current.is_some() {
+                add.class_list().add_1("active").unwrap();
+            }
+            modes.append_child(&add).unwrap();
         }
         dock.append_child(&modes).unwrap();
 
@@ -599,16 +685,21 @@ impl Driver {
 
         dock.append_child(&element(document, "span", "ink-dock-sep"))
             .unwrap();
-        let has_selection = self
-            .1
-            .try_borrow()
-            .ok()
-            .and_then(|registry| registry.page.as_ref().map(PageSurface::has_selection))
-            .unwrap_or(false);
+        let has_selection = self.1.try_borrow().ok().is_some_and(|registry| {
+            registry
+                .page
+                .as_ref()
+                .is_some_and(PageSurface::has_selection)
+                || registry
+                    .canvases
+                    .iter()
+                    .any(|view| view.try_borrow().is_ok_and(|view| view.has_selection()))
+        });
         for (action, glyph, label, show) in [
             ("undo", "undo", "Undo", true),
             ("redo", "redo", "Redo", true),
             ("delete", "trash", "Delete", has_selection),
+            ("fit", "maximize", "Zoom to fit", board),
         ] {
             if !show {
                 continue;
@@ -619,7 +710,9 @@ impl Driver {
             dock.append_child(&button).unwrap();
         }
 
-        if inner.ink_panel_open {
+        if inner.canvas_tray_open && !board {
+            wrap.append_child(&tray).unwrap();
+        } else if inner.ink_panel_open {
             wrap.append_child(&self.render_ink_panel(document, inner, &rgb))
                 .unwrap();
         } else if inner.ink_mode && page_touch::needs_scroll_hint() {
@@ -790,6 +883,8 @@ impl Driver {
     /// Mounts, follows, configures and lays out the page ink layer after a
     /// render. Also starts the one-time migration of legacy Ink blocks.
     pub(crate) fn sync_page_surface(&self, view_doc: &InkstoneDocument, editable: bool) {
+        let ready = crate::document_ready(&self.0.borrow());
+        self.sync_canvases(view_doc, editable && ready);
         let has_surface = web_sys::window()
             .and_then(|window| window.document())
             .and_then(|document| document.query_selector(".page-surface").ok().flatten())
@@ -1042,6 +1137,9 @@ impl Driver {
             event.prevent_default();
             return true;
         }
+        if in_canvas(event) {
+            return true;
+        }
         let Some(target) = event_element(event) else {
             return false;
         };
@@ -1207,6 +1305,7 @@ impl Driver {
                     .get_attribute("data-tool")
                     .unwrap_or_else(|| "pen".into());
                 let mut inner = self.0.borrow_mut();
+                inner.canvas_tray_open = false;
                 if inner.ink_mode && inner.ink_tool == tool && tool_draws(&tool) {
                     inner.ink_panel_open = !inner.ink_panel_open;
                 } else {
@@ -1227,18 +1326,35 @@ impl Driver {
                     .collect::<Vec<_>>();
                 if let [r, g, b] = parts[..] {
                     self.0.borrow_mut().ink_brush_color = (r, g, b);
+                    if let Some(effects) = self.with_canvas(|view| view.recolor((r, g, b))) {
+                        self.canvas_effects(effects);
+                    }
                 }
+            }
+            "fit" => {
+                self.with_canvas(|view| view.fit());
+                return;
             }
             "style" => {
                 let mut inner = self.0.borrow_mut();
                 inner.ink_panel_open = !inner.ink_panel_open;
+                inner.canvas_tray_open = false;
+            }
+            "tray" => {
+                let mut inner = self.0.borrow_mut();
+                inner.canvas_tray_open = !inner.canvas_tray_open;
+                inner.ink_panel_open = false;
             }
             "size" => return,
             "undo" | "redo" => {
                 if !self.page_editable() {
                     return;
                 }
-                if kind == "undo" {
+                if self.0.borrow().client_state.effective_view_doc().is_board() {
+                    if let Some(effects) = self.with_canvas(|view| view.history(kind == "undo")) {
+                        self.canvas_effects(effects);
+                    }
+                } else if kind == "undo" {
                     self.undo_page();
                 } else {
                     self.redo_page();
@@ -1246,6 +1362,14 @@ impl Driver {
             }
             "delete" => {
                 if !self.page_editable() {
+                    return;
+                }
+                if let Some(effects) = self
+                    .with_canvas(|view| view.has_selection().then(|| view.delete_selection()))
+                    .flatten()
+                {
+                    self.canvas_effects(effects);
+                    self.render();
                     return;
                 }
                 let result = {
@@ -1326,6 +1450,9 @@ impl Driver {
             let inner = self.0.borrow();
             (inner.ink_mode, inner.ink_tool.clone())
         };
+        if in_canvas(event) || crate::canvas::is_canvas_tool(&tool) {
+            return;
+        }
         let touch = ink_mode && pointer_type == "touch";
         let routed = ink_mode
             && (pointer_type == "pen" || (pointer_type == "mouse" && event.button() == 0) || touch);
@@ -1637,6 +1764,9 @@ impl Driver {
     }
 
     fn page_keydown(&self, event: &web_sys::KeyboardEvent) {
+        if in_canvas(event) {
+            return;
+        }
         if let Some(textarea) = event_element(event)
             .filter(|element| element.class_list().contains("page-source"))
             .and_then(|element| element.dyn_into::<web_sys::HtmlTextAreaElement>().ok())

@@ -1,3 +1,4 @@
+pub mod canvas;
 pub mod crypto_types;
 pub mod doc_ops;
 pub mod document;
@@ -10,6 +11,7 @@ pub mod page_ink;
 pub mod protocol;
 pub mod text_crdt;
 
+pub use canvas::{BOARD_KIND, CanvasItem, ItemKind, ItemPatch, KIND_KEY};
 pub use doc_ops::{
     CollaborativeInkUpdate, DOCUMENT_UPDATE_V2_VERSION, DOCUMENT_UPDATE_VERSION, DocumentOp,
     DocumentUpdate, INK_UPDATE_PAYLOAD_VERSION, InkBlockConversion, PageInkUpdate, ReplayOutcome,
@@ -20,7 +22,7 @@ pub use document::{
     INK_COLLABORATION_VERSION, InkAnchor, InkCollaborationState, PAGE_WIDTH, PageInkLayer,
     first_page_ink_layer, new_document, new_opaque_ink_content, new_page_ink_layer,
 };
-pub use ids::{BlockId, CommentId, DocId, InkGroupId, UpdateId};
+pub use ids::{BlockId, CommentId, DocId, InkGroupId, ItemId, UpdateId};
 pub use ink_snapshot::InkSnapshot;
 pub use page_ink::plan_ink_block_migration;
 pub use protocol::{INK_PRESENCE_VERSION, InkPresencePayload};

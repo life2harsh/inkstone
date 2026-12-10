@@ -128,6 +128,20 @@ fn paths(name: &str) -> &'static str {
         "mark" => {
             r#"<path d="M12 19c-4 0-7-2.5-7-6 0-4 3.5-6 7-10 3.5 4 7 6 7 10 0 3.5-3 6-7 6Z"/><path d="M12 19v-7"/>"#
         }
+        "pointer" => r#"<path d="M4 4l7 17 2.5-7.5L21 11Z"/>"#,
+        "sticky" => {
+            r#"<path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5Z"/><path d="M15 3v5a1 1 0 0 0 1 1h5"/>"#
+        }
+        "square" => r#"<rect width="18" height="14" x="3" y="5" rx="2"/>"#,
+        "circle" => r#"<ellipse cx="12" cy="12" rx="10" ry="8"/>"#,
+        "diamond" => r#"<path d="M12 2.5 21.5 12 12 21.5 2.5 12Z"/>"#,
+        "connector" => r#"<path d="M5 19 19 5"/><path d="M10 5h9v9"/>"#,
+        "board" => {
+            r#"<rect width="20" height="16" x="2" y="4" rx="2"/><rect width="6" height="5" x="5" y="7" rx="1"/><path d="M14 9h4"/><path d="M14 13h4"/><path d="M6 16h12"/>"#
+        }
+        "maximize" => {
+            r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#
+        }
         _ => "",
     }
 }
@@ -217,6 +231,14 @@ mod tests {
             "arrow-up",
             "arrow-down",
             "type",
+            "pointer",
+            "sticky",
+            "square",
+            "circle",
+            "diamond",
+            "connector",
+            "board",
+            "maximize",
             "pen",
             "highlighter",
             "eraser",

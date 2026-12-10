@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{BlockId, CommentId, DocId, InkGroupId};
+use crate::ids::{BlockId, CommentId, DocId, InkGroupId, ItemId};
 use crate::text_crdt::RelativePosition;
 
 pub const DOCUMENT_SCHEMA_VERSION: u32 = 1;
@@ -29,6 +29,8 @@ pub struct InkstoneDocument {
     pub ink: Option<PageInkLayer>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub comments: BTreeMap<CommentId, Comment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<ItemId, crate::canvas::CanvasItem>,
 }
 
 /// A note pinned to the page like ink, or a reply in another comment's thread.
@@ -225,6 +227,7 @@ impl InkstoneDocument {
             metadata: BTreeMap::new(),
             ink: None,
             comments: BTreeMap::new(),
+            items: BTreeMap::new(),
         }
     }
 

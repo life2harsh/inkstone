@@ -118,6 +118,15 @@ pub fn portable_markdown(doc: &InkstoneDocument, image_dir: &str, stem: &str) ->
             push_images(&mut output, group);
         }
     }
+    let mut texts = doc
+        .items
+        .values()
+        .filter(|item| !item.text.trim().is_empty())
+        .collect::<Vec<_>>();
+    texts.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    for item in texts {
+        push_paragraph(&mut output, &item.text);
+    }
     push_images(&mut output, loose);
     while output.ends_with("\n\n") {
         output.pop();

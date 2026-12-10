@@ -32,17 +32,21 @@ pub struct PageCommit {
     pub anchor: Option<(InkGroupId, InkAnchor)>,
 }
 
-pub struct PageSurface {
-    doc_id: DocId,
-    stream_epoch: Uuid,
+pub struct InkLayer {
+    pub doc_id: DocId,
+    pub stream_epoch: Uuid,
     /// Snapshot that creates the layer. Sent with every update until the
     /// document is seen to have the layer, so a dropped first update cannot
     /// strand later ones.
     bootstrap: Option<Vec<u8>>,
-    handle: StonepenHandle,
-    canvas: web_sys::HtmlCanvasElement,
+    pub handle: StonepenHandle,
     synced: Option<inkstone_core::InkSnapshot>,
-    read_only: bool,
+    pub read_only: bool,
+}
+
+pub struct PageSurface {
+    ink: InkLayer,
+    canvas: web_sys::HtmlCanvasElement,
     frames: HashMap<InkGroupId, (f32, f32, f32)>,
     page_scale: f32,
     bounds: HashMap<InkGroupId, Rect>,
@@ -121,15 +125,15 @@ fn markdown_text(doc: &InkstoneDocument, block_id: BlockId) -> Option<&str> {
     }
 }
 
-impl PageSurface {
+impl InkLayer {
     pub fn mount(
+        canvas_id: &str,
         doc_id: DocId,
         layer: Option<&PageInkLayer>,
         actor: [u8; 16],
         read_only: bool,
     ) -> Result<Self, JsValue> {
-        let canvas = ensure_canvas()?;
-        let mut handle = mount_stonepen(PAGE_CANVAS_ID)?;
+        let mut handle = mount_stonepen(canvas_id)?;
         handle.set_collaboration_actor(&actor)?;
         handle.set_surface_mode(true);
         handle.set_finger_drawing(true);
@@ -167,37 +171,9 @@ impl PageSurface {
             stream_epoch,
             bootstrap,
             handle,
-            canvas,
             synced,
             read_only,
-            frames: HashMap::new(),
-            page_scale: 1.0,
-            bounds: HashMap::new(),
-            block_offsets: HashMap::new(),
-            source_lines: HashMap::new(),
-            recent: None,
-            active_group: None,
-            gesture: None,
-            pending_anchor: None,
-            canvas_box: (0.0, 0.0, 0.0, 0.0),
-            brush_width: 0.0,
         })
-    }
-
-    pub fn doc_id(&self) -> DocId {
-        self.doc_id
-    }
-
-    pub fn stream_epoch(&self) -> Uuid {
-        self.stream_epoch
-    }
-
-    pub fn read_only(&self) -> bool {
-        self.read_only
-    }
-
-    pub fn gesture_active(&self) -> bool {
-        self.gesture.is_some()
     }
 
     /// Brings the runtime up to date with the document's layer. Returns
@@ -240,16 +216,8 @@ impl PageSurface {
             return;
         }
         self.handle.set_tool(tool);
-        self.brush_width = width;
         self.handle.set_brush_width(width);
         self.handle.set_brush_color(color.0, color.1, color.2);
-    }
-
-    pub fn destroy(mut self) -> Result<Option<PageInkUpdate>, JsValue> {
-        let update = self.take_update()?;
-        self.handle.destroy();
-        let _ = self.canvas.style().set_property("display", "none");
-        Ok(update)
     }
 
     pub fn take_update(&mut self) -> Result<Option<PageInkUpdate>, JsValue> {
@@ -264,53 +232,119 @@ impl PageSurface {
             bootstrap_snapshot: self.bootstrap.clone(),
         }))
     }
+}
+
+impl PageSurface {
+    pub fn mount(
+        doc_id: DocId,
+        layer: Option<&PageInkLayer>,
+        actor: [u8; 16],
+        read_only: bool,
+    ) -> Result<Self, JsValue> {
+        let canvas = ensure_canvas()?;
+        Ok(Self {
+            ink: InkLayer::mount(PAGE_CANVAS_ID, doc_id, layer, actor, read_only)?,
+            canvas,
+            frames: HashMap::new(),
+            page_scale: 1.0,
+            bounds: HashMap::new(),
+            block_offsets: HashMap::new(),
+            source_lines: HashMap::new(),
+            recent: None,
+            active_group: None,
+            gesture: None,
+            pending_anchor: None,
+            canvas_box: (0.0, 0.0, 0.0, 0.0),
+            brush_width: 0.0,
+        })
+    }
+
+    pub fn doc_id(&self) -> DocId {
+        self.ink.doc_id
+    }
+
+    pub fn stream_epoch(&self) -> Uuid {
+        self.ink.stream_epoch
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.ink.read_only
+    }
+
+    pub fn gesture_active(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    pub fn sync(&mut self, layer: Option<&PageInkLayer>) -> Result<bool, JsValue> {
+        self.ink.sync(layer)
+    }
+
+    pub fn configure(&mut self, tool: &str, width: f32, color: (u8, u8, u8)) {
+        if !self.ink.read_only {
+            self.brush_width = width;
+        }
+        self.ink.configure(tool, width, color);
+    }
+
+    pub fn destroy(mut self) -> Result<Option<PageInkUpdate>, JsValue> {
+        let update = self.take_update()?;
+        self.ink.handle.destroy();
+        let _ = self.canvas.style().set_property("display", "none");
+        Ok(update)
+    }
+
+    pub fn take_update(&mut self) -> Result<Option<PageInkUpdate>, JsValue> {
+        self.ink.take_update()
+    }
 
     pub fn take_preview(&mut self) -> Option<Vec<u8>> {
-        self.handle
+        self.ink
+            .handle
             .take_local_preview()
             .ok()
             .filter(|preview| !preview.is_empty())
     }
 
     pub fn apply_remote_preview(&mut self, participant: Uuid, preview: &[u8], now_ms: f64) {
-        let _ = self.handle.apply_remote_preview(
+        let _ = self.ink.handle.apply_remote_preview(
             participant.as_bytes(),
-            self.stream_epoch.as_bytes(),
+            self.ink.stream_epoch.as_bytes(),
             preview,
             now_ms,
         );
     }
 
     pub fn remove_remote_participant(&mut self, participant: Uuid) {
-        self.handle
-            .remove_remote_preview(participant.as_bytes(), self.stream_epoch.as_bytes());
+        self.ink
+            .handle
+            .remove_remote_preview(participant.as_bytes(), self.ink.stream_epoch.as_bytes());
     }
 
     pub fn expire_remote_previews(&mut self, now_ms: f64, ttl_ms: f64) {
-        self.handle.expire_remote_previews(now_ms, ttl_ms);
+        self.ink.handle.expire_remote_previews(now_ms, ttl_ms);
     }
 
     pub fn undo(&mut self) -> Result<Option<PageInkUpdate>, JsValue> {
-        self.handle.undo();
+        self.ink.handle.undo();
         self.take_update()
     }
 
     pub fn redo(&mut self) -> Result<Option<PageInkUpdate>, JsValue> {
-        self.handle.redo();
+        self.ink.handle.redo();
         self.take_update()
     }
 
     pub fn has_selection(&self) -> bool {
-        self.handle.has_selection()
+        self.ink.handle.has_selection()
     }
 
     pub fn delete_selection(&mut self) -> Result<Option<PageInkUpdate>, JsValue> {
-        self.handle.run_command("delete_selection");
+        self.ink.handle.run_command("delete_selection");
         self.take_update()
     }
 
     pub fn clear_selection(&mut self) {
-        self.handle.run_command("clear_selection");
+        self.ink.handle.run_command("clear_selection");
     }
 
     /// Anchored groups that no longer have any strokes.
@@ -330,6 +364,7 @@ impl PageSurface {
 
     fn refresh_bounds(&mut self) {
         self.bounds = self
+            .ink
             .handle
             .frame_bounds()
             .into_iter()
@@ -357,7 +392,7 @@ impl PageSurface {
         }
         let (width, height) = (max_x - min_x, max_y - min_y);
         (
-            self.handle.export_view_svg(min_x, min_y, width, height),
+            self.ink.handle.export_view_svg(min_x, min_y, width, height),
             min_x,
             min_y,
             width,
@@ -371,7 +406,7 @@ impl PageSurface {
             .iter()
             .map(|(group, (x, y, scale))| (group.0.into_bytes(), *x, *y, *scale))
             .collect::<Vec<_>>();
-        self.handle.set_frames(&frames);
+        self.ink.handle.set_frames(&frames);
     }
 
     pub fn hide(&self) {
@@ -412,11 +447,11 @@ impl PageSurface {
             let resized = (next_box.2, next_box.3) != (self.canvas_box.2, self.canvas_box.3);
             self.canvas_box = next_box;
             if resized {
-                self.handle.resize();
+                self.ink.handle.resize();
             }
         }
         let page = surface.get_bounding_client_rect();
-        self.handle.set_view(
+        self.ink.handle.set_view(
             (page.left() - next_box.0) as f32,
             (page.top() - next_box.1) as f32,
             1.0,
@@ -803,7 +838,7 @@ impl PageSurface {
         editing: Option<BlockId>,
         drawing: bool,
     ) -> bool {
-        if self.read_only || self.gesture.is_some() {
+        if self.ink.read_only || self.gesture.is_some() {
             return false;
         }
         let Some(surface) = dom_document()
@@ -887,15 +922,15 @@ impl PageSurface {
             };
             let scale = self.frames.get(&group).map_or(1.0, |frame| frame.2);
             if self.brush_width > 0.0 {
-                self.handle.set_brush_width(self.brush_width / scale);
+                self.ink.handle.set_brush_width(self.brush_width / scale);
             }
-            self.handle.set_active_frame(Some(group.0.into_bytes()));
+            self.ink.handle.set_active_frame(Some(group.0.into_bytes()));
             self.active_group = Some(group);
         } else {
-            self.handle.set_active_frame(None);
+            self.ink.handle.set_active_frame(None);
         }
 
-        let started = self.handle.forward_pointer_down(event);
+        let started = self.ink.handle.forward_pointer_down(event);
         if started {
             self.gesture = Some(event.pointer_id());
         } else {
@@ -914,7 +949,7 @@ impl PageSurface {
 
     pub fn forward_move(&mut self, event: &web_sys::PointerEvent) {
         if self.owns_pointer(event.pointer_id()) {
-            self.handle.forward_pointer_move(event);
+            self.ink.handle.forward_pointer_move(event);
         }
     }
 
@@ -923,9 +958,9 @@ impl PageSurface {
             return false;
         }
         if cancelled {
-            self.handle.forward_pointer_cancel(event);
+            self.ink.handle.forward_pointer_cancel(event);
         } else {
-            self.handle.forward_pointer_up(event);
+            self.ink.handle.forward_pointer_up(event);
         }
         self.gesture = None;
         true

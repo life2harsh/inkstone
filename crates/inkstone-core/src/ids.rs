@@ -30,6 +30,22 @@ pub struct UpdateId(pub Uuid);
 #[serde(transparent)]
 pub struct InkGroupId(pub Uuid);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ItemId(pub Uuid);
+
+impl ItemId {
+    pub fn new_v4() -> Self {
+        ItemId(Uuid::new_v4())
+    }
+}
+
+impl fmt::Display for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl DocId {
     pub fn new_v4() -> Self {
         DocId(Uuid::new_v4())
