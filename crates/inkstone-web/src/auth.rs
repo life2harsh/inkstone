@@ -376,7 +376,7 @@ pub(crate) fn view(ui: Ui) -> impl IntoView {
                         <span class="brand-mark">{svg("mark", "icon")}</span>
                         <h1>"Inkstone"</h1>
                     </header>
-                    <p class="auth-tagline">"Notes, ink and ideas on one page, encrypted end to end."</p>
+                    <p class="auth-tagline">"Notes, ink and ideas on one page."</p>
                     {screen(ui, current)}
                     {move || error.get().flatten().map(|text| view! { <p class="auth-error" role="alert">{text}</p> })}
                     {move || notice.get().flatten().map(|text| view! { <p class="auth-status" role="status">{text}</p> })}

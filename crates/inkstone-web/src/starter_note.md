@@ -1,6 +1,6 @@
 # Welcome to Inkstone
 
-One page for typing, handwriting and linking ideas. Everything in this vault is end-to-end encrypted, so only your devices can read it.
+One page for typing, handwriting and linking ideas.
 
 ## Type
 

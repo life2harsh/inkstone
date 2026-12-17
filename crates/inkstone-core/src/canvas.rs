@@ -509,9 +509,16 @@ mod tests {
         let arrow = CanvasItem::new(ItemKind::Arrow, 10.0, 10.0, -80.0, -40.0);
         let mut doc = board_with(vec![(a, arrow), (s, sticky(0.0))]);
         assert_eq!(doc.items[&a].w, -80.0);
-        let flip = ItemPatch { w: Some(-5.0), rot: Some(45.0), ..Default::default() };
+        let flip = ItemPatch {
+            w: Some(-5.0),
+            rot: Some(45.0),
+            ..Default::default()
+        };
         assert!(apply(&mut doc, patch(s, flip)).is_err());
-        let turn = ItemPatch { rot: Some(45.0), ..Default::default() };
+        let turn = ItemPatch {
+            rot: Some(45.0),
+            ..Default::default()
+        };
         apply(&mut doc, patch(s, turn)).unwrap();
         assert_eq!(doc.items[&s].rot, 45.0);
         assert!(!json(&doc).contains("\"rot\":0"));

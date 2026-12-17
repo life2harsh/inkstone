@@ -1,0 +1,2 @@
+DELETE FROM vault_tokens;
+ALTER TABLE vault_tokens ADD COLUMN device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE;

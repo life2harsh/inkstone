@@ -196,3 +196,66 @@ async fn connected_vault_rejects_wrong_key_and_missing_master_key() {
     let doc_id = write_note(&base, workspace.id, &key).await;
     assert!(connected::doc_markdown(&state, doc_id).await.is_err());
 }
+
+#[tokio::test]
+async fn a_vault_token_files_markdown_as_a_readable_note() {
+    let (base, _pool, state) = setup_with_master_key(Some(MasterKey::new([9; 32]))).await;
+    let key = crypto::random_key().unwrap();
+    let workspace: WorkspaceResponse =
+        create_vault(&base, &key, VaultProtection::Connected, Some(key))
+            .await
+            .json()
+            .await
+            .unwrap();
+    let issue = |id: Uuid| {
+        client()
+            .post(format!("{base}/api/workspaces/{id}/token"))
+            .headers(dev_headers())
+            .send()
+    };
+    let token = issue(workspace.id)
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let send = |token: String| {
+        client()
+            .post(format!("{base}/api/notes"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "markdown": "# Standup: launch/plan\n## TL;DR\n- ship it",
+                "folder": "Calls"
+            }))
+            .send()
+    };
+    let first: serde_json::Value = send(token.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(first["path"], "Calls/Standup launch plan.md");
+    let second: serde_json::Value = send(token.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(second["path"], "Calls/Standup launch plan 2.md");
+    let doc_id = Uuid::parse_str(first["doc_id"].as_str().unwrap()).unwrap();
+    let markdown = connected::doc_markdown(&state, doc_id).await.unwrap();
+    assert!(
+        markdown.contains("## TL;DR") && markdown.contains("ship it"),
+        "{markdown}"
+    );
+    assert_eq!(send("ink_nope".into()).await.unwrap().status(), 401);
+
+    let private: WorkspaceResponse = create_vault(&base, &key, VaultProtection::Private, None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issue(private.id).await.unwrap().status(), 403);
+    let renewed = issue(workspace.id)
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_ne!(renewed["token"], token.as_str());
+    assert_eq!(send(token).await.unwrap().status(), 401);
+}

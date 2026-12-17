@@ -40,6 +40,7 @@ pub fn create_router(state: AppState) -> Router {
         .merge(routes::workspaces::router())
         .merge(routes::invitations::router())
         .merge(routes::docs::router())
+        .merge(routes::notes::router())
         .merge(routes::assets::router())
         .merge(routes::projections::router())
         .merge(routes::sync::router())

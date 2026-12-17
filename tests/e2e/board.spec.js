@@ -162,8 +162,12 @@ test('shapes are dragged out, resized from any corner, rotated, and arrows drawn
   await page.locator('.explorer-new-board-btn').click();
   await page.locator('.explorer-create-input').fill('Shapes');
   await page.locator('.explorer-create-input').press('Enter');
-  await closeSidebar(page);
   const board = page.locator('.board-host');
+  await expect(board).toBeAttached();
+  await expect(async () => {
+    await closeSidebar(page);
+    await page.locator('.ink-pen[data-tool="pen"]').click({ trial: true, timeout: 1000 });
+  }).toPass();
   await expect(board).toBeVisible();
   const box = await board.boundingBox();
   const at = (fx, fy) => [box.x + box.width * fx, box.y + box.height * fy];

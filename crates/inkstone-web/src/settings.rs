@@ -62,6 +62,8 @@ pub(crate) struct Settings {
     invite_expiry: &'static str,
     inviting: bool,
     invite_url: Option<String>,
+    connected: bool,
+    vault_token: Option<String>,
     copy_status: Option<String>,
     requests: Vec<(String, String)>,
     invitations: Vec<(String, String, bool)>,
@@ -179,6 +181,15 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Settings {
         },
         inviting: inner.invitation_in_flight,
         invite_url: inner.invite_url.clone(),
+        connected: inner.workspaces.iter().any(|workspace| {
+            Some(workspace.id) == inner.workspace_id
+                && workspace.protection == inkstone_core::protocol::VaultProtection::Connected
+        }),
+        vault_token: inner
+            .vault_token
+            .as_ref()
+            .filter(|(id, _)| Some(*id) == inner.workspace_id)
+            .map(|(_, token)| token.clone()),
         copy_status: inner.invite_copy_status.clone(),
         requests: inner
             .key_requests
@@ -595,6 +606,17 @@ fn sharing(ui: Ui) -> impl IntoView {
     let inviting = pick_field(ui, |s| s.inviting);
     let link = pick_field(ui, |s| (s.invite_url.clone(), s.copy_status.clone()));
     let pending = pick_field(ui, |s| (s.requests.clone(), s.invitations.clone()));
+    let app = pick_field(ui, |s| (s.connected && s.can_invite, s.vault_token.clone()));
+    let app_view = move || {
+        app.get().filter(|(on, _)| *on).map(|(_, token)| view! {
+            <h4>"Connect an app"</h4>
+            <p class="settings-help">"Apps like callnotes can add notes to this vault with a token. Making a new token turns off the old one."</p>
+            {token.map(|token| view! {
+                <textarea class="vault-token" readonly aria-label="App token" prop:value=token></textarea>
+            })}
+            <button class="vault-token-btn">"Make app token"</button>
+        })
+    };
     let member_rows = move || {
         members.get().unwrap_or_default().into_iter().map(|member| {
             let roles: &[&str] = if member.guest { &["viewer", "editor"] } else { &["viewer", "editor", "admin", "owner"] };
@@ -656,6 +678,7 @@ fn sharing(ui: Ui) -> impl IntoView {
         {move || access.get().flatten().map(access_view)}
         <div class="settings-member-list">{member_rows}</div>
         {invite_form}
+        {app_view}
         {move || link.get().map(|(url, status)| view! {
             {url.map(|url| view! {
                 <textarea class="invite-url" readonly aria-label="Invitation share URL" prop:value=url></textarea>

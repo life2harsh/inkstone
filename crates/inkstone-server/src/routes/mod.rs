@@ -4,6 +4,7 @@ pub mod devices;
 pub mod docs;
 pub mod health;
 pub mod invitations;
+pub mod notes;
 pub mod projections;
 pub mod recovery;
 pub mod sync;

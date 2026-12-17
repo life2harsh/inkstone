@@ -757,6 +757,7 @@ pub struct DriverInner {
     invite_expiry_hours: i64,
     invitation_in_flight: bool,
     invite_url: Option<String>,
+    vault_token: Option<(uuid::Uuid, String)>,
     invite_copy_status: Option<String>,
     pending_invite: Option<InviteFragment>,
     open_signup: bool,
@@ -939,6 +940,7 @@ impl Driver {
                 invite_expiry_hours: 168,
                 invitation_in_flight: false,
                 invite_url: None,
+                vault_token: None,
                 invite_copy_status: None,
                 pending_invite: parse_invite_fragment(),
                 open_signup: false,
@@ -5730,6 +5732,24 @@ impl Driver {
         });
     }
 
+    fn issue_vault_token(&self) {
+        let Some(workspace_id) = self.0.borrow().workspace_id else {
+            return;
+        };
+        let this = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let endpoint = format!("/api/workspaces/{workspace_id}/token");
+            match api::json::<serde_json::Value, ()>("POST", &endpoint, None).await {
+                Ok(value) => {
+                    let token = value["token"].as_str().unwrap_or_default().to_string();
+                    this.0.borrow_mut().vault_token = Some((workspace_id, token));
+                    this.render();
+                }
+                Err(error) => this.set_sync_error(error.message),
+            }
+        });
+    }
+
     async fn ensure_remote_doc(&self, doc_id: DocId, path: &str) -> Result<(), String> {
         if self.0.borrow().remote_docs.contains(&doc_id) {
             return Ok(());
@@ -10242,6 +10262,10 @@ fn setup_event_delegation(driver: &Driver) -> Result<(), JsValue> {
         }
         if class == "invite-btn" {
             d_click.create_invitation();
+            return;
+        }
+        if class == "vault-token-btn" {
+            d_click.issue_vault_token();
             return;
         }
         if class == "workspace-switch-btn" {

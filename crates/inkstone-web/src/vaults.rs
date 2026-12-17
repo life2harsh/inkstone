@@ -173,11 +173,11 @@ pub fn access_summary(workspace: &WorkspaceResponse) -> String {
         (true, Some(people)) => format!("{link} · {people}"),
         (true, None) => link.into(),
         (false, Some(people)) => format!("Shared · {people}"),
-        (false, None) => "Private".into(),
+        (false, None) => "Only you".into(),
     };
     match workspace.protection {
         VaultProtection::Connected => format!("{summary} · Connected"),
-        VaultProtection::Private => summary,
+        VaultProtection::Private => format!("{summary} · Encrypted"),
     }
 }
 
@@ -188,10 +188,10 @@ pub(crate) fn protection_choices(
 ) -> impl leptos::IntoView {
     use leptos::prelude::*;
     let choices = [
-        (VaultProtection::Private, "lock", "Private (recommended)",
-            "Only your devices can read this vault. Not even the server. If you lose your password and recovery key, the notes are gone."),
         (VaultProtection::Connected, "eye", "Connected",
-            "The server can also read this vault, so AI assistants (Claude, ChatGPT) and server search can work with it. Whoever runs the server can read it too."),
+            "Works with apps like callnotes and AI assistants, and the server can search it. Whoever runs the server can read it."),
+        (VaultProtection::Private, "lock", "Private",
+            "Only your devices can read this vault. Not even the server. If you lose your password and recovery key, the notes are gone."),
     ]
     .map(|(choice, icon, title, text)| {
         let selected = selected.clone();
@@ -364,7 +364,11 @@ impl Driver {
         inner.new_vault = Some(NewVaultDraft {
             name: String::new(),
             access: VaultAccess::Private,
-            protection: VaultProtection::Private,
+            protection: if connected_available {
+                VaultProtection::Connected
+            } else {
+                VaultProtection::Private
+            },
             connected_available,
             busy: false,
             error: None,
@@ -1139,13 +1143,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(access_of(&workspace), VaultAccess::Private);
-        assert_eq!(access_summary(&workspace), "Private");
+        assert_eq!(access_summary(&workspace), "Only you · Encrypted");
         workspace.member_count = 3;
         assert_eq!(access_of(&workspace), VaultAccess::Shared);
-        assert_eq!(access_summary(&workspace), "Shared · 3 people");
+        assert_eq!(access_summary(&workspace), "Shared · 3 people · Encrypted");
         workspace.public_link = true;
         assert_eq!(access_of(&workspace), VaultAccess::Public);
-        assert_eq!(access_summary(&workspace), "Public link · 3 people");
+        assert_eq!(
+            access_summary(&workspace),
+            "Public link · 3 people · Encrypted"
+        );
         workspace.protection = VaultProtection::Connected;
         assert_eq!(
             access_summary(&workspace),
