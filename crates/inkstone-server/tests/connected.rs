@@ -259,3 +259,107 @@ async fn a_vault_token_files_markdown_as_a_readable_note() {
     assert_ne!(renewed["token"], token.as_str());
     assert_eq!(send(token).await.unwrap().status(), 401);
 }
+
+async fn connected_vault_token(base: &str) -> String {
+    let key = crypto::random_key().unwrap();
+    let workspace: WorkspaceResponse =
+        create_vault(base, &key, VaultProtection::Connected, Some(key))
+            .await
+            .json()
+            .await
+            .unwrap();
+    client()
+        .post(format!("{base}/api/workspaces/{}/token", workspace.id))
+        .headers(dev_headers())
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn file_note(base: &str, token: &str, markdown: &str) -> String {
+    client()
+        .post(format!("{base}/api/notes"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "markdown": markdown }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_vault_token_searches_and_reads_only_its_own_vault() {
+    let (base, _pool, _state) = setup_with_master_key(Some(MasterKey::new([9; 32]))).await;
+    let mine = connected_vault_token(&base).await;
+    let theirs = connected_vault_token(&base).await;
+    let older = file_note(&base, &mine, "# Pricing call\nWe agreed on the Rupee plan.").await;
+    let newer = file_note(&base, &mine, "# Groceries\nmilk, eggs, rupee coins").await;
+    file_note(&base, &mine, "# Unrelated\nnothing here").await;
+    let hidden = file_note(&base, &theirs, "# Rupee secrets\nrupee").await;
+    let get = |path: &str, token: &str, query: &[(&str, &str)]| {
+        client()
+            .get(format!("{base}{path}"))
+            .bearer_auth(token)
+            .query(query)
+            .send()
+    };
+
+    let hits: Vec<serde_json::Value> = get("/api/notes/search", &mine, &[("q", "RUPEE")])
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paths: Vec<_> = hits
+        .iter()
+        .map(|hit| hit["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [newer.as_str(), older.as_str()]);
+    assert_eq!(hits[1]["title"], "Pricing call");
+    assert!(hits[1]["snippet"].as_str().unwrap().contains("Rupee plan"));
+    assert!(hits[1]["updated_at"].is_string());
+    let limited: Vec<serde_json::Value> = get(
+        "/api/notes/search",
+        &mine,
+        &[("q", "rupee"), ("limit", "1")],
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(limited.len(), 1);
+
+    let note: serde_json::Value = get("/api/notes/read", &mine, &[("path", &older)])
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(note["title"], "Pricing call");
+    assert!(note["markdown"].as_str().unwrap().contains("Rupee plan"));
+    let status = |response: reqwest::Result<reqwest::Response>| response.unwrap().status();
+    assert_eq!(
+        status(get("/api/notes/read", &mine, &[("path", &hidden)]).await),
+        404
+    );
+    assert_eq!(
+        status(get("/api/notes/read", &mine, &[("path", "Nope.md")]).await),
+        404
+    );
+    for path in ["/api/notes/search", "/api/notes/read"] {
+        let query = [("q", "rupee"), ("path", older.as_str())];
+        assert_eq!(status(get(path, "ink_nope", &query).await), 401);
+    }
+}

@@ -1,8 +1,10 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use inkstone_core::crypto;
+use inkstone_core::markdown::materialize_document_markdown;
 use inkstone_core::{
     BlockContent, BlockId, DocId, DocumentBlock, DocumentOp, DocumentUpdate, UpdateId,
 };
@@ -10,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::{Auth, hash_secret, new_secret};
-use crate::connected::workspace_key;
+use crate::connected::{read_doc, workspace_key};
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -34,6 +36,35 @@ struct NoteResponse {
     doc_id: Uuid,
     path: String,
 }
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    q: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct ReadQuery {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct SearchHit {
+    path: String,
+    title: String,
+    snippet: String,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct NoteBody {
+    path: String,
+    title: String,
+    markdown: String,
+    updated_at: DateTime<Utc>,
+}
+
+type VaultDoc = (Uuid, String, DateTime<Utc>);
 
 async fn issue_token(
     State(state): State<AppState>,
@@ -109,24 +140,138 @@ fn split_title(markdown: &str) -> (Option<String>, String) {
     }
 }
 
-async fn create_note(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<NoteRequest>,
-) -> AppResult<Json<NoteResponse>> {
+async fn token_owner(state: &AppState, headers: &HeaderMap) -> AppResult<(Uuid, Uuid, Uuid)> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| token.starts_with("ink_"))
         .ok_or_else(|| AppError::Unauthorized("Vault token required".into()))?;
-    let (workspace_id, user_id, device): (Uuid, Uuid, Uuid) = sqlx::query_as(
+    sqlx::query_as(
         "SELECT workspace_id, user_id, device_id FROM vault_tokens WHERE token_hash = $1",
     )
     .bind(hash_secret(token.trim().as_bytes()))
     .fetch_optional(&state.db)
     .await?
-    .ok_or_else(|| AppError::Unauthorized("Unknown vault token".into()))?;
+    .ok_or_else(|| AppError::Unauthorized("Unknown vault token".into()))
+}
+
+async fn vault_docs(
+    state: &AppState,
+    key: &[u8; 32],
+    workspace_id: Uuid,
+) -> AppResult<Vec<VaultDoc>> {
+    let rows: Vec<(Uuid, Vec<u8>, Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, encrypted_path, path_nonce, updated_at FROM docs
+         WHERE workspace_id = $1 ORDER BY updated_at DESC",
+    )
+    .bind(workspace_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, path, nonce, updated_at)| {
+            crypto::open(key, &nonce, &path, &crypto::path_aad(workspace_id, id))
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|path| (id, path, updated_at))
+        })
+        .collect())
+}
+
+async fn readable_vault(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> AppResult<([u8; 32], Uuid, Vec<VaultDoc>)> {
+    let (workspace_id, user_id, _) = token_owner(state, headers).await?;
+    db::verify_workspace_access(&state.db, workspace_id, user_id).await?;
+    let key = workspace_key(state, workspace_id).await?;
+    let docs = vault_docs(state, &key, workspace_id).await?;
+    Ok((key, workspace_id, docs))
+}
+
+fn note_title(title: &str, path: &str) -> String {
+    if title.is_empty() {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name.strip_suffix(".md").unwrap_or(name).to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn snippet(markdown: &str, at: usize) -> String {
+    markdown
+        .chars()
+        .skip(at.saturating_sub(80))
+        .take(200)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn search_notes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> AppResult<Json<Vec<SearchHit>>> {
+    let (key, workspace_id, docs) = readable_vault(&state, &headers).await?;
+    let needle = query.q.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err(AppError::BadRequest("Search text is required".into()));
+    }
+    let limit = query.limit.unwrap_or(10).clamp(1, 50);
+    let mut hits = Vec::new();
+    for (doc_id, path, updated_at) in docs {
+        if hits.len() == limit {
+            break;
+        }
+        let Ok(document) = read_doc(&state, &key, workspace_id, doc_id).await else {
+            continue;
+        };
+        let title = note_title(&document.title, &path);
+        let markdown = materialize_document_markdown(&document);
+        let lower = markdown.to_lowercase();
+        let found = lower.find(&needle);
+        if found.is_none() && !title.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let at = found.map_or(0, |at| lower[..at].chars().count());
+        hits.push(SearchHit {
+            snippet: snippet(&markdown, at),
+            path,
+            title,
+            updated_at,
+        });
+    }
+    Ok(Json(hits))
+}
+
+async fn read_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ReadQuery>,
+) -> AppResult<Json<NoteBody>> {
+    let (key, workspace_id, docs) = readable_vault(&state, &headers).await?;
+    let (doc_id, path, updated_at) = docs
+        .into_iter()
+        .find(|(_, path, _)| *path == query.path)
+        .ok_or_else(|| AppError::NotFound("Note not found".into()))?;
+    let document = read_doc(&state, &key, workspace_id, doc_id).await?;
+    Ok(Json(NoteBody {
+        title: note_title(&document.title, &path),
+        markdown: materialize_document_markdown(&document),
+        path,
+        updated_at,
+    }))
+}
+
+async fn create_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<NoteRequest>,
+) -> AppResult<Json<NoteResponse>> {
+    let (workspace_id, user_id, device) = token_owner(&state, &headers).await?;
     db::verify_workspace_write(&state.db, workspace_id, user_id).await?;
     if req.markdown.len() > MAX_NOTE_BYTES {
         return Err(AppError::BadRequest("Note is too large".into()));
@@ -144,18 +289,10 @@ async fn create_note(
         .map(|folder| folder.split('/').map(clean).collect::<Vec<_>>().join("/"))
         .filter(|folder| !folder.is_empty());
 
-    let taken: Vec<(Uuid, Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT id, encrypted_path, path_nonce FROM docs WHERE workspace_id = $1")
-            .bind(workspace_id)
-            .fetch_all(&state.db)
-            .await?;
-    let taken: std::collections::HashSet<String> = taken
+    let taken: std::collections::HashSet<String> = vault_docs(&state, &key, workspace_id)
+        .await?
         .into_iter()
-        .filter_map(|(id, path, nonce)| {
-            crypto::open(&key, &nonce, &path, &crypto::path_aad(workspace_id, id))
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-        })
+        .map(|(_, path, _)| path)
         .collect();
     let stem = folder.map_or(title.clone(), |folder| format!("{folder}/{title}"));
     let path = (1..)
@@ -234,5 +371,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/workspaces/{workspace_id}/token", post(issue_token))
         .route("/api/notes", post(create_note))
+        .route("/api/notes/search", get(search_notes))
+        .route("/api/notes/read", get(read_note))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTE_BYTES + 4096))
 }

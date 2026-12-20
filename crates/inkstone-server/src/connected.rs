@@ -3,6 +3,7 @@ use std::path::Path;
 
 use base64::Engine;
 use inkstone_core::crypto;
+use inkstone_core::document::InkstoneDocument;
 use inkstone_core::{DocId, DocumentUpdate, SyncedDocumentSnapshot, UpdateId};
 use uuid::Uuid;
 
@@ -133,6 +134,17 @@ pub async fn doc_markdown(state: &AppState, doc_id: Uuid) -> AppResult<String> {
         .await?
         .ok_or_else(|| AppError::NotFound("Document not found".into()))?;
     let key = workspace_key(state, workspace_id).await?;
+    read_doc(state, &key, workspace_id, doc_id)
+        .await
+        .map(|document| inkstone_core::markdown::materialize_document_markdown(&document))
+}
+
+pub async fn read_doc(
+    state: &AppState,
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    doc_id: Uuid,
+) -> AppResult<InkstoneDocument> {
     let corrupt =
         |error: String| AppError::Internal(format!("Vault content is unreadable: {error}"));
     let snapshot: Option<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
@@ -146,7 +158,7 @@ pub async fn doc_markdown(state: &AppState, doc_id: Uuid) -> AppResult<String> {
     let snapshot = snapshot
         .map(|(seq, ciphertext, nonce)| {
             crypto::open(
-                &key,
+                key,
                 &nonce,
                 &ciphertext,
                 &crypto::snapshot_aad(workspace_id, doc_id, seq),
@@ -170,7 +182,7 @@ pub async fn doc_markdown(state: &AppState, doc_id: Uuid) -> AppResult<String> {
         .into_iter()
         .map(|(update_id, ciphertext, nonce)| {
             let bytes = crypto::open(
-                &key,
+                key,
                 &nonce,
                 &ciphertext,
                 &crypto::update_aad(workspace_id, doc_id, update_id),
@@ -183,11 +195,7 @@ pub async fn doc_markdown(state: &AppState, doc_id: Uuid) -> AppResult<String> {
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(corrupt)?;
-    let document =
-        inkstone_core::replay_document(DocId(doc_id), snapshot, updates).map_err(corrupt)?;
-    Ok(inkstone_core::markdown::materialize_document_markdown(
-        &document,
-    ))
+    inkstone_core::replay_document(DocId(doc_id), snapshot, updates).map_err(corrupt)
 }
 
 #[cfg(test)]
