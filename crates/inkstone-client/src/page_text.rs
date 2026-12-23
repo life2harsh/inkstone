@@ -48,6 +48,7 @@ impl Split {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnterAction {
+    Ignore,
     /// Let the textarea insert a newline.
     Default,
     /// Replace the block text and put the caret at `caret`.
@@ -559,6 +560,9 @@ fn exit_at_line(text: &str, start: usize, end: usize) -> Split {
 /// the next item, and on an empty item it leaves the list. Anywhere else it
 /// ends the block at the caret and continues in a new one.
 pub fn enter_action(text: &str, caret: u32) -> EnterAction {
+    if text.trim().is_empty() {
+        return EnterAction::Ignore;
+    }
     let at = byte_of_utf16(text, caret);
     if inside_fence(text, at) {
         return EnterAction::Default;
@@ -626,7 +630,7 @@ pub fn enter_action(text: &str, caret: u32) -> EnterAction {
         };
     }
 
-    if at == 0 && !text.is_empty() {
+    if at == 0 {
         // Enter at the very start pushes the block down.
         return EnterAction::Split(Split {
             pieces: vec![
@@ -821,35 +825,78 @@ pub fn slash_query(text: &str, caret: u32) -> Option<(u32, String)> {
     Some((utf16_of_byte(text, slash), query.to_string()))
 }
 
-/// Commands matching `query`, best first: label prefix, then word prefix,
-/// then anywhere in the label or keywords.
-pub fn filter_commands(query: &str) -> Vec<&'static SlashCommand> {
-    let query = query.to_lowercase();
+/// How well `query` matches `text`, higher first: prefix, word prefix,
+/// substring, then letters in order starting at a word.
+pub fn fuzzy(query: &str, text: &str) -> Option<u32> {
+    let (query, text) = (query.to_lowercase(), text.to_lowercase());
+    let words = |text: &str| {
+        text.char_indices()
+            .filter(|(at, c)| {
+                c.is_alphanumeric()
+                    && !text[..*at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+            })
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>()
+    };
+    if text.starts_with(&query) {
+        return Some(400);
+    }
+    if words(&text)
+        .iter()
+        .any(|at| text[*at..].starts_with(&query))
+    {
+        return Some(300);
+    }
+    if text.contains(&query) {
+        return Some(200);
+    }
+    let mut wanted = query.chars().filter(|c| !c.is_whitespace());
+    let first = wanted.next()?;
+    let start = words(&text)
+        .into_iter()
+        .find(|at| text[*at..].starts_with(first))?;
+    let mut rest = text[start..].chars().skip(1);
+    let mut gaps = 0;
+    for want in wanted {
+        loop {
+            if rest.next()? == want {
+                break;
+            }
+            gaps += 1;
+        }
+    }
+    Some(100 - gaps.min(99))
+}
+
+/// Commands matching `query`, best first; `recent` ids break ties.
+pub fn filter_commands(query: &str, recent: &[String]) -> Vec<&'static SlashCommand> {
     let mut ranked = SLASH_COMMANDS
         .iter()
         .filter_map(|command| {
-            let label = command.label.to_lowercase();
-            let rank = if query.is_empty() || label.starts_with(&query) {
-                0
-            } else if label
+            let label = fuzzy(query, command.label);
+            let keyword = command
+                .keywords
                 .split_whitespace()
-                .any(|word| word.starts_with(&query))
-            {
-                1
-            } else if label.contains(&query)
-                || command
-                    .keywords
-                    .split_whitespace()
-                    .any(|word| word.starts_with(&query))
-            {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, command))
+                .any(|word| word.starts_with(&query.to_lowercase()))
+                .then_some(200);
+            let rank = label.max(keyword)?;
+            let used = recent
+                .iter()
+                .position(|id| id == command.id)
+                .unwrap_or(usize::MAX);
+            Some((
+                (
+                    std::cmp::Reverse(if query.is_empty() { 0 } else { rank }),
+                    used,
+                ),
+                command,
+            ))
         })
         .collect::<Vec<_>>();
-    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.sort_by_key(|(key, _)| *key);
     ranked.into_iter().map(|(_, command)| command).collect()
 }
 
@@ -1062,6 +1109,12 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_an_empty_block_adds_nothing() {
+        assert_eq!(enter_action("", 0), EnterAction::Ignore);
+        assert_eq!(enter_action("\n\n", 2), EnterAction::Ignore);
+    }
+
+    #[test]
     fn enter_continues_and_leaves_lists_and_quotes() {
         assert_eq!(
             enter_action("- one", 5),
@@ -1197,7 +1250,7 @@ mod tests {
     #[test]
     fn commands_filter_by_label_and_keywords() {
         let ids = |query: &str| {
-            filter_commands(query)
+            filter_commands(query, &[])
                 .iter()
                 .map(|c| c.id)
                 .collect::<Vec<_>>()
@@ -1207,6 +1260,11 @@ mod tests {
         assert_eq!(ids("eq"), vec!["math"]);
         assert_eq!(ids("list")[0], "bullet");
         assert!(ids("zzz").is_empty());
+        assert_eq!(ids("tbl"), vec!["table"]);
+        assert_eq!(ids("hdg 2")[0], "h2");
+        let recent = ["quote".to_string(), "h3".to_string()];
+        assert_eq!(filter_commands("", &recent)[0].id, "quote");
+        assert_eq!(filter_commands("head", &recent)[0].id, "h3");
     }
 
     #[test]

@@ -227,7 +227,7 @@ pub fn utf16_offset_of_line_col(text: &str, line: u32, col: u32) -> u32 {
         .find('\n')
         .map(|end| line_start_byte + end)
         .unwrap_or(text.len());
-    let mut target = line_start_byte + col.saturating_sub(1) as usize;
+    let mut target = line_start_byte.saturating_add(col.saturating_sub(1) as usize);
     target = target.min(line_end_byte);
     while !text.is_char_boundary(target) {
         target -= 1;

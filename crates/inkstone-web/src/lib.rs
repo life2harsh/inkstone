@@ -27,6 +27,7 @@ pub mod knowledge;
 mod live;
 pub mod local_graph;
 pub mod markdown_render;
+mod marks;
 pub mod math_render;
 mod page_commands;
 mod page_drag;
@@ -38,7 +39,9 @@ mod page_history;
 mod page_morph;
 pub mod page_surface;
 mod page_touch;
+mod palette;
 mod panes;
+mod passkeys;
 mod pdf_pages;
 mod prefs;
 pub mod search;
@@ -68,13 +71,13 @@ use inkstone_core::document::{BlockContent, InkstoneDocument};
 use inkstone_core::ids::{BlockId, DocId, UpdateId};
 use inkstone_core::protocol::{
     ApproveInvitationKeyRequest, AssetChunkResponse, AssetResponse, AuthConfigResponse,
-    AuthUserResponse, ChangePasswordRequest, ClientWsMessage, ConsumeEmailVerificationRequest,
-    ConsumePasswordResetRequest, CreateAssetRequest, CreateDocRequest, CreateInvitationRequest,
-    CreateInvitationResponse, CreateWorkspaceRequest, DeviceResponse, DocResponse,
-    EncryptedUpdateResponse, GenericMessageResponse, InvitationKeyRequestResponse,
-    InvitationRegisterRequest, InvitationResponse, LoginRequest, OutgoingInvitationResponse,
-    OwnerSetupRequest, PaginatedResponse, PathProjectionResponse, PostSnapshotRequest,
-    PublicLinkResponse, PutAssetChunkRequest, PutPathProjectionRequest,
+    AuthUserResponse, ChangePasswordRequest, ClientWsMessage, ConnectedAppResponse,
+    ConsumeEmailVerificationRequest, ConsumePasswordResetRequest, CreateAssetRequest,
+    CreateDocRequest, CreateInvitationRequest, CreateInvitationResponse, CreateWorkspaceRequest,
+    DeviceResponse, DocResponse, EncryptedUpdateResponse, GenericMessageResponse,
+    InvitationKeyRequestResponse, InvitationRegisterRequest, InvitationResponse, LoginRequest,
+    OutgoingInvitationResponse, OwnerSetupRequest, PaginatedResponse, PathProjectionResponse,
+    PostSnapshotRequest, PublicLinkResponse, PutAssetChunkRequest, PutPathProjectionRequest,
     PutWorkspaceKeyEnvelopeRequest, RecoveryEnvelopeRequest, RecoveryEnvelopeResponse,
     RegisterRequest, ServerWsMessage, SubmitInvitationKeyRequest, TokenRequest,
     TransferOwnershipRequest, TreeAssetMetadataUpdate, TreeDocPathUpdate, TreePathProjectionUpdate,
@@ -515,6 +518,7 @@ fn expire_auth_context(inner: &mut DriverInner) {
     inner.outgoing_invitations.clear();
     inner.key_requests.clear();
     inner.devices.clear();
+    inner.connected_apps.clear();
     inner.auth_error = Some("You've been signed out. Sign in again; your changes are safe.".into());
     inner.invitation_generation += 1;
     inner.advance_workspace_revision();
@@ -669,6 +673,8 @@ pub struct DriverInner {
     pub persistence_status: String,
     pub storage_error: Option<String>,
     pub document_error: Option<String>,
+    history_incomplete: bool,
+    rebuilds_tried: HashSet<DocId>,
     pub local_persistence_error: Option<String>,
     pub selected_doc_id: DocId,
     pub entries: Vec<WorkspaceEntry>,
@@ -752,6 +758,11 @@ pub struct DriverInner {
     outgoing_invitations: Vec<OutgoingInvitationResponse>,
     key_requests: Vec<InvitationKeyRequestResponse>,
     devices: Vec<DeviceResponse>,
+    connected_apps: Vec<ConnectedAppResponse>,
+    passkeys: Vec<inkstone_core::protocol::PasskeyResponse>,
+    passkey_busy: bool,
+    passkey_message: Option<Result<String, String>>,
+    locked_by_passkey: bool,
     invite_email: String,
     invite_role: String,
     invite_expiry_hours: i64,
@@ -859,6 +870,8 @@ impl Driver {
                 persistence_status: "Initializing...".to_string(),
                 storage_error: None,
                 document_error: None,
+                history_incomplete: false,
+                rebuilds_tried: HashSet::new(),
                 local_persistence_error: None,
                 selected_doc_id: doc_id,
                 entries: Vec::new(),
@@ -902,7 +915,8 @@ impl Driver {
                 auth_phase: AuthPhase::Checking,
                 auth_user: None,
                 auth_error: None,
-                auth_notice: None,
+                auth_notice: connect_query()
+                    .map(|_| "Sign in to finish connecting your app.".to_string()),
                 link_email: fragment_email_from_window(),
                 pending_password: None,
                 account_token_flow: parse_account_token_fragment_from_window(),
@@ -935,6 +949,11 @@ impl Driver {
                 outgoing_invitations: Vec::new(),
                 key_requests: Vec::new(),
                 devices: Vec::new(),
+                connected_apps: Vec::new(),
+                passkeys: Vec::new(),
+                passkey_busy: false,
+                passkey_message: None,
+                locked_by_passkey: false,
                 invite_email: String::new(),
                 invite_role: "editor".to_string(),
                 invite_expiry_hours: 168,
@@ -1120,7 +1139,7 @@ impl Driver {
             inner.deferred_navigation.take()
         };
         if let Some(path) = path {
-            self.select_entry(&path);
+            self.open_entry(&path);
         }
     }
 
@@ -1351,6 +1370,11 @@ impl Driver {
     }
 
     fn select_entry(&self, path: &str) {
+        self.0.borrow_mut().sidebar_open = false;
+        self.open_entry(path);
+    }
+
+    fn open_entry(&self, path: &str) {
         {
             let inner = self.0.borrow();
             if !inner.local_mode && !inner.active_workspace_ownership.contains_key(path) {
@@ -1368,7 +1392,6 @@ impl Driver {
         if self.0.borrow().client_state.has_pending_intent() || pending_text_persistence {
             let mut inner = self.0.borrow_mut();
             inner.deferred_navigation = Some(path_str);
-            inner.sidebar_open = false;
             inner.inspector_open &= !inspector_is_drawer();
             inner.persistence_status = if inner.client_state.local_persistence_failed()
                 || inner
@@ -1394,7 +1417,6 @@ impl Driver {
             inner.document_error = None;
             revoke_asset_preview(&mut inner.asset_preview_url);
             inner.asset_preview_type.clear();
-            inner.sidebar_open = false;
             inner.inspector_open &= !inspector_is_drawer();
             inner.editing_block = None;
             inner.pending_block_caret = None;
@@ -2521,6 +2543,7 @@ impl Driver {
 
             let mut search_docs = Vec::new();
             let mut summaries = HashMap::new();
+            let mut waiting = HashMap::new();
 
             // Rebuild knowledge index completely from scratch
             let mut new_knowledge = knowledge::KnowledgeIndex::new();
@@ -2558,6 +2581,7 @@ impl Driver {
                     match record_result {
                         Ok(Some(record_json)) => match storage::deserialize_record(&record_json) {
                             Ok(record) => {
+                                waiting.insert(doc_id, record.pending_updates.len());
                                 let edited_at_ms = record
                                     .pending_updates
                                     .iter()
@@ -2680,6 +2704,7 @@ impl Driver {
                 {
                     return;
                 }
+                WAITING.set(waiting);
                 inner.search_documents = search_docs;
                 inner.note_summaries = summaries;
                 inner.knowledge = new_knowledge;
@@ -3000,10 +3025,7 @@ impl Driver {
             .map(|input| input.value())
             .unwrap_or_default();
         if endpoint == "/api/auth/login" {
-            let mut inner = self.0.borrow_mut();
-            inner.new_account_setup_pending = false;
-            inner.recovery_key_display = None;
-            inner.account_vault_key = None;
+            self.begin_sign_in();
         }
         if email.trim().is_empty() || password.is_empty() {
             self.0.borrow_mut().auth_error = Some("Email and password are required".into());
@@ -3097,7 +3119,10 @@ impl Driver {
                 _ => return,
             };
             match result {
-                Ok(user) => this.bootstrap_authenticated(user, Some(password)).await,
+                Ok(user) => {
+                    let connect = connect_query().filter(|_| endpoint == "/api/auth/login");
+                    this.enter(user, Some(password), connect).await;
+                }
                 Err(error) => {
                     let mut inner = this.0.borrow_mut();
                     inner.auth_phase = AuthPhase::SignedOut;
@@ -3107,6 +3132,31 @@ impl Driver {
                 }
             }
         });
+    }
+
+    fn begin_sign_in(&self) {
+        let mut inner = self.0.borrow_mut();
+        inner.new_account_setup_pending = false;
+        inner.recovery_key_display = None;
+        inner.account_vault_key = None;
+        inner.pending_password = None;
+        inner.locked_by_passkey = false;
+        inner.passkeys.clear();
+        inner.passkey_message = None;
+    }
+
+    async fn enter(
+        &self,
+        user: AuthUserResponse,
+        password: Option<String>,
+        connect: Option<String>,
+    ) {
+        self.bootstrap_authenticated(user, password).await;
+        if let (Some(query), Some(window)) = (connect, web_sys::window()) {
+            let _ = window
+                .location()
+                .replace(&format!("/oauth/authorize?{query}"));
+        }
     }
 
     fn account_token_action(&self) {
@@ -3606,6 +3656,8 @@ impl Driver {
         let this = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             this.bootstrap_authenticated(user, Some(password)).await;
+            this.0.borrow_mut().pending_password = None;
+            this.render();
         });
     }
 
@@ -3644,6 +3696,38 @@ impl Driver {
             drop(inner);
             self.render();
         }
+    }
+
+    /// Lets an invited person in as soon as the owner approves this device.
+    fn await_approval(&self, user: AuthUserResponse, workspace_id: uuid::Uuid) {
+        let this = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut delay = 3000;
+            loop {
+                page_export::sleep(delay).await;
+                if this.0.borrow().auth_phase != AuthPhase::AwaitingKey {
+                    return;
+                }
+                let hidden = web_sys::window()
+                    .and_then(|window| window.document())
+                    .is_some_and(|document| document.hidden());
+                delay = approval_delay(delay, hidden);
+                if hidden {
+                    continue;
+                }
+                let approved =
+                    api::json::<PaginatedResponse<WorkspaceResponse>, serde_json::Value>(
+                        "GET",
+                        "/api/workspaces",
+                        None,
+                    )
+                    .await
+                    .is_ok_and(|list| list.items.iter().any(|item| item.id == workspace_id));
+                if approved {
+                    return this.bootstrap_authenticated(user, None).await;
+                }
+            }
+        });
     }
 
     async fn bootstrap_authenticated_inner(
@@ -3763,6 +3847,9 @@ impl Driver {
                 inner.recovery_key_display = None;
                 drop(inner);
                 self.render();
+                if let Some(workspace_id) = awaiting_workspace {
+                    self.await_approval(user.clone(), workspace_id);
+                }
                 return Ok(());
             }
             let chosen = self.0.borrow_mut().first_vault_protection.take();
@@ -4432,7 +4519,7 @@ impl Driver {
         self.persist_active_workspace_ownership(workspace_id).await
     }
 
-    async fn refresh_inactive_document(
+    async fn refresh_document(
         &self,
         workspace_id: uuid::Uuid,
         key: [u8; 32],
@@ -4440,11 +4527,6 @@ impl Driver {
         remote_seq: Option<i64>,
         db: &IndexedDb,
     ) -> Result<bool, String> {
-        if self.0.borrow().selected_doc_id == doc_id
-            && self.0.borrow().client_state.phase() != SessionPhase::Closed
-        {
-            return Ok(false);
-        }
         let storage_key = document_storage_key(Some(workspace_id), doc_id);
         let mut record = match db
             .get_document_record(&storage_key)
@@ -4455,7 +4537,15 @@ impl Driver {
                 .map_err(|error| format!("local record is corrupt: {error}"))?,
             None => storage::new_record(doc_id),
         };
-        if remote_seq.is_some_and(|seq| record.confirmed_seq >= seq) {
+        let known_seq = record.confirmed_seq;
+        let rebuilding = !record.complete && self.0.borrow_mut().rebuilds_tried.insert(doc_id);
+        if rebuilding {
+            record = storage::LocalDocumentRecord {
+                pending_updates: record.pending_updates,
+                edited_at_ms: record.edited_at_ms,
+                ..storage::new_record(doc_id)
+            };
+        } else if remote_seq.is_some_and(|seq| record.confirmed_seq >= seq) {
             return Ok(false);
         }
         let mut changed = false;
@@ -4485,10 +4575,12 @@ impl Driver {
                 {
                     return Err("snapshot identity or version is invalid".into());
                 }
-                record.confirmed_doc = payload.document;
-                record.confirmed_seq = snapshot.base_seq;
-                record.text_snapshot = Some(payload.text_snapshot);
-                changed = true;
+                if payload.complete {
+                    record.confirmed_doc = payload.document;
+                    record.confirmed_seq = snapshot.base_seq;
+                    record.text_snapshot = Some(payload.text_snapshot);
+                    changed = true;
+                }
             }
             Ok(_) => {}
             Err(error) if error.status == 404 => {}
@@ -4504,7 +4596,9 @@ impl Driver {
             pending_updates: record
                 .pending_updates
                 .iter()
-                .filter(|update| matches!(update.op, DocumentOp::ApplyTextUpdateV2 { .. }))
+                .filter(|update| {
+                    !rebuilding && matches!(update.op, DocumentOp::ApplyTextUpdateV2 { .. })
+                })
                 .cloned()
                 .collect(),
         });
@@ -4550,6 +4644,9 @@ impl Driver {
                     return Err("decrypted tail update identity mismatch".into());
                 }
                 storage::note_edit(&mut record, update.applied_at_ms);
+                record
+                    .pending_updates
+                    .retain(|pending| pending.update_id != update.update_id);
                 if !matches!(update.op, DocumentOp::ApplyTextUpdateV2 { .. }) {
                     // Blocks, ink and moves replay on the document itself;
                     // only text goes through the CRDT, which then learns
@@ -4595,11 +4692,11 @@ impl Driver {
                         .take(400)
                         .collect::<String>()
                     })?;
-                record.confirmed_doc = checkpoint.document.clone();
+                storage::preserve_collaborative_text(
+                    &mut record.confirmed_doc,
+                    &checkpoint.document,
+                );
                 record.text_snapshot = Some(checkpoint.text_snapshot.clone());
-                record
-                    .pending_updates
-                    .retain(|pending| pending.update_id != checkpoint.merged_update_id);
                 record.confirmed_seq = encrypted.seq;
                 state.transition(TextClientEvent::RemoteMergePersisted { token });
                 changed = true;
@@ -4608,7 +4705,11 @@ impl Driver {
                 break;
             }
         }
+        if rebuilding && record.confirmed_seq < known_seq {
+            return Err("server history is shorter than this device's copy".into());
+        }
         if changed {
+            record.text_projection = None;
             let json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
             db.put_document_record(&storage_key, &json)
                 .await
@@ -4857,10 +4958,18 @@ impl Driver {
                 quarantined.push(format!("{} document mapping: {error:?}", doc.id));
                 continue;
             }
-            match self
-                .refresh_inactive_document(workspace_id, key, doc_id, doc.current_seq, &document_db)
-                .await
-            {
+            let open = {
+                let inner = self.0.borrow();
+                inner.selected_doc_id == doc_id
+                    && inner.client_state.phase() != SessionPhase::Closed
+            };
+            let refreshed = if open {
+                Ok(false)
+            } else {
+                self.refresh_document(workspace_id, key, doc_id, doc.current_seq, &document_db)
+                    .await
+            };
+            match refreshed {
                 Ok(true) => background_changed = true,
                 Ok(false) => {}
                 Err(error) => {
@@ -5345,6 +5454,7 @@ impl Driver {
             inner.outgoing_invitations.clear();
             inner.key_requests.clear();
             inner.devices.clear();
+            inner.connected_apps.clear();
             inner.invite_email.clear();
             inner.invitation_in_flight = false;
             inner.invite_url = None;
@@ -5500,7 +5610,9 @@ impl Driver {
             return;
         };
         let this = self.clone();
+        self.0.borrow_mut().passkey_message = None;
         wasm_bindgen_futures::spawn_local(async move {
+            this.load_passkeys().await;
             let members_path = format!("/api/workspaces/{workspace_id}/members");
             if let Ok(response) = api::json::<
                 PaginatedResponse<WorkspaceMemberResponse>,
@@ -5518,6 +5630,15 @@ impl Driver {
             .await;
             if let Ok(devices) = devices {
                 this.0.borrow_mut().devices = devices;
+            }
+            if let Ok(apps) = api::json::<Vec<ConnectedAppResponse>, serde_json::Value>(
+                "GET",
+                "/api/connected-apps",
+                None,
+            )
+            .await
+            {
+                this.0.borrow_mut().connected_apps = apps;
             }
             if can_admin {
                 let invitations_path = format!("/api/workspaces/{workspace_id}/invitations");
@@ -5619,6 +5740,7 @@ impl Driver {
             }
             ("revoke-device", _) => format!("/api/auth/devices/{id}"),
             ("revoke-session", _) => format!("/api/auth/sessions/{id}"),
+            ("disconnect-app", _) => format!("/api/connected-apps/{id}"),
             _ => return,
         };
         let this = self.clone();
@@ -8378,6 +8500,30 @@ impl Driver {
                     let storage_key = document_storage_key(workspace_id, doc_id);
                     let mut record_result = db.get_document_record(&storage_key).await;
                     let workspace_key = this.0.borrow().workspace_key;
+                    let incomplete = |record: &Result<Option<String>, JsValue>| {
+                        record
+                            .as_ref()
+                            .ok()
+                            .and_then(|record| record.as_deref())
+                            .and_then(|json| storage::deserialize_record(json).ok())
+                            .is_some_and(|record| !record.complete)
+                    };
+                    if let (Some(workspace_id), Some(key), true) =
+                        (workspace_id, workspace_key, incomplete(&record_result))
+                    {
+                        if let Err(error) = this
+                            .refresh_document(workspace_id, key, doc_id, None, &db)
+                            .await
+                        {
+                            web_sys::console::warn_1(
+                                &format!("Note history could not be rebuilt yet: {error}").into(),
+                            );
+                        }
+                        record_result = db.get_document_record(&storage_key).await;
+                    }
+                    if this.0.borrow().selected_doc_id == doc_id {
+                        this.0.borrow_mut().history_incomplete = incomplete(&record_result);
+                    }
                     if let (Some(workspace_id), Some(key)) = (workspace_id, workspace_key) {
                         let local_seq = record_result
                             .as_ref()
@@ -8406,6 +8552,7 @@ impl Driver {
                                     .map_err(|error| format!("Invalid decrypted snapshot: {error}"))
                             });
                             match hydrated {
+                                Ok(snapshot_payload) if !snapshot_payload.complete => {}
                                 Ok(snapshot_payload)
                                     if snapshot_payload.version
                                         == storage::SYNCED_DOCUMENT_SNAPSHOT_VERSION
@@ -8427,6 +8574,7 @@ impl Driver {
                                         text_snapshot: Some(snapshot_payload.text_snapshot),
                                         text_projection: Some(snapshot_payload.document.clone()),
                                         edited_at_ms,
+                                        complete: true,
                                     };
                                     if let Ok(json) = serde_json::to_string(&record) {
                                         if db.put_document_record(&storage_key, &json).await.is_ok()
@@ -8984,6 +9132,9 @@ impl Driver {
                 }
             }
             Effect::UploadSnapshot(snapshot) => {
+                if this.0.borrow().history_incomplete {
+                    return;
+                }
                 let context = this.socket_context();
                 let text_checkpoint = this.0.borrow().text_client_state.as_ref().map(|state| {
                     (
@@ -9009,6 +9160,7 @@ impl Driver {
                     storage::preserve_collaborative_text(&mut document, &text_document);
                     let payload = storage::SyncedDocumentSnapshot {
                         version: storage::SYNCED_DOCUMENT_SNAPSHOT_VERSION,
+                        complete: true,
                         document,
                         text_snapshot,
                     };
@@ -10748,6 +10900,16 @@ fn setup_event_delegation(driver: &Driver) -> Result<(), JsValue> {
 
     // Layout only depends on width. A phone keyboard changes just the height,
     // and re-rendering then would replace the focused field and close it.
+    let on_network = Closure::wrap(
+        Box::new(move |_event: web_sys::Event| ui::refresh()) as Box<dyn FnMut(web_sys::Event)>
+    );
+    for event in ["online", "offline"] {
+        web_sys::window()
+            .expect("No global window found")
+            .add_event_listener_with_callback(event, on_network.as_ref().unchecked_ref())?;
+    }
+    on_network.forget();
+
     let d_resize = driver.clone();
     let rendered_width = std::cell::Cell::new(viewport_width());
     let on_resize = Closure::wrap(Box::new(move |_event: web_sys::Event| {
@@ -10855,7 +11017,11 @@ fn setup_event_delegation(driver: &Driver) -> Result<(), JsValue> {
         let is_ctrl_cmd = event.ctrl_key() || event.meta_key();
         if is_ctrl_cmd && is_k {
             event.prevent_default();
-            ui::quick_search(true);
+            palette::toggle();
+            return;
+        }
+        if palette::shortcut(&event) {
+            event.prevent_default();
             return;
         }
 
@@ -10959,18 +11125,56 @@ fn workspace_key_metadata(workspace_id: uuid::Uuid) -> String {
     format!("\0workspace_key:{workspace_id}")
 }
 
-fn sync_status_text(inner: &DriverInner, phase: SessionPhase) -> &'static str {
-    if inner.sync_error.is_some() || inner.auth_error.is_some() {
-        return "Sync needs attention";
+fn approval_delay(delay: i32, hidden: bool) -> i32 {
+    if hidden {
+        3000
+    } else {
+        (delay * 3 / 2).min(30_000)
     }
-    match phase {
-        SessionPhase::Live => "Encrypted sync is live",
-        SessionPhase::CatchingUp => "Decrypting remote changes...",
-        SessionPhase::Connecting => "Connecting encrypted sync...",
-        SessionPhase::Offline => "Offline; changes stay local",
-        SessionPhase::Error => "Sync needs attention",
-        SessionPhase::HydratingLocal => "Loading local encrypted state...",
-        SessionPhase::Closed => "No document connected",
+}
+
+thread_local! {
+    static WAITING: RefCell<HashMap<DocId, usize>> = RefCell::default();
+}
+
+/// Changes not yet on the server, over every note this session knows of.
+fn waiting_changes(inner: &DriverInner) -> usize {
+    let current = inner.client_state.effective_view_doc().id;
+    let count = inner.client_state.pending_local().len()
+        + inner
+            .text_client_state
+            .as_ref()
+            .map_or(0, |text| text.pending_updates().len());
+    WAITING.with_borrow_mut(|waiting| {
+        if inner.selected_path.is_some() {
+            waiting.insert(current, count);
+        }
+        waiting.values().sum()
+    })
+}
+
+fn sync_label(
+    local: bool,
+    attention: bool,
+    saving: bool,
+    offline: bool,
+    waiting: usize,
+    connected: bool,
+) -> String {
+    let changes = match waiting {
+        0 => None,
+        1 => Some("1 change waiting".to_string()),
+        n => Some(format!("{n} changes waiting")),
+    };
+    match (changes, local) {
+        _ if attention => "Sync needs attention".into(),
+        _ if saving => "Saving…".into(),
+        (_, true) => "Saved on this device".into(),
+        (Some(changes), _) if offline => format!("Offline, {changes}"),
+        _ if offline => "Offline · saved on this device".into(),
+        (Some(changes), _) => format!("Saved on this device · {changes}"),
+        _ if connected => "Synced".into(),
+        _ => "Saved on this device".into(),
     }
 }
 
@@ -11128,6 +11332,11 @@ fn parse_owner_setup_fragment_from_window() -> Option<String> {
     let token = parse_owner_setup_fragment(&window.location().hash().ok()?)?;
     clear_sensitive_fragment();
     Some(token)
+}
+
+fn connect_query() -> Option<String> {
+    let hash = web_sys::window()?.location().hash().ok()?;
+    hash.strip_prefix("#connect=").map(str::to_owned)
 }
 
 fn clear_sensitive_fragment() {
@@ -11869,5 +12078,42 @@ mod tests {
 
         assert_eq!(tracker.phase(doc_id, first_block), InkSavePhase::Failed);
         assert_eq!(tracker.phase(doc_id, second_block), InkSavePhase::Saving);
+    }
+
+    #[test]
+    fn the_sync_line_never_claims_synced_with_changes_waiting() {
+        let label = |attention, saving, offline, waiting, connected| {
+            super::sync_label(false, attention, saving, offline, waiting, connected)
+        };
+        assert_eq!(label(false, false, false, 0, true), "Synced");
+        assert_eq!(label(false, false, false, 0, false), "Saved on this device");
+        assert_eq!(
+            label(false, false, false, 2, true),
+            "Saved on this device · 2 changes waiting"
+        );
+        assert_eq!(
+            label(false, false, true, 1, false),
+            "Offline, 1 change waiting"
+        );
+        assert_eq!(
+            label(false, false, true, 0, false),
+            "Offline · saved on this device"
+        );
+        assert_eq!(label(false, true, true, 1, false), "Saving…");
+        assert_eq!(label(true, false, false, 0, true), "Sync needs attention");
+        assert_eq!(
+            super::sync_label(true, false, false, true, 0, false),
+            "Saved on this device"
+        );
+    }
+
+    #[test]
+    fn approval_checks_back_off_and_restart_after_a_hidden_tab() {
+        let mut delay = 3000;
+        for _ in 0..12 {
+            delay = super::approval_delay(delay, false);
+        }
+        assert_eq!(delay, 30_000);
+        assert_eq!(super::approval_delay(delay, true), 3000);
     }
 }

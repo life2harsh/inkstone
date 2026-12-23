@@ -6,7 +6,6 @@ use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
 struct TouchState {
-    pen_seen: bool,
     panned: bool,
     points: HashMap<i32, (f64, f64)>,
     last_mid: Option<(f64, f64)>,
@@ -38,12 +37,33 @@ fn scroller() -> Option<web_sys::Element> {
         .flatten()
 }
 
-pub(crate) fn note_pen() {
-    TOUCH.with(|touch| touch.borrow_mut().pen_seen = true);
+const PEN_KEY: &str = "inkstone-pen-seen";
+
+/// Records that a real pen is in use; true the first time on this device.
+pub(crate) fn note_pen() -> bool {
+    let first = !pen_seen();
+    if first {
+        crate::prefs::remember(PEN_KEY, "pen");
+    }
+    first
 }
 
 pub(crate) fn pen_seen() -> bool {
-    TOUCH.with(|touch| touch.borrow().pen_seen)
+    !crate::prefs::recent(PEN_KEY).is_empty()
+}
+
+fn touch_draws(pen_seen: bool, finger_allowed: bool, tool: &str) -> bool {
+    tool != "comment" && (tool == "lasso" || !pen_seen || finger_allowed)
+}
+
+/// Whether a finger uses `tool` rather than scrolling the page.
+pub(crate) fn finger_draws(tool: &str) -> bool {
+    touch_draws(pen_seen(), crate::prefs::get("finger") == "draw", tool)
+}
+
+/// The pen's eraser end (32) or its button (2).
+pub(crate) fn pen_erasing(event: &web_sys::PointerEvent) -> bool {
+    event.pointer_type() == "pen" && event.buttons() & 34 != 0
 }
 
 pub(crate) fn touch_down(id: i32, x: f64, y: f64) -> usize {
@@ -59,10 +79,7 @@ pub(crate) fn touch_down(id: i32, x: f64, y: f64) -> usize {
 }
 
 pub(crate) fn needs_scroll_hint() -> bool {
-    TOUCH.with(|touch| {
-        let touch = touch.borrow();
-        !touch.pen_seen && !touch.panned
-    })
+    !pen_seen() && !TOUCH.with(|touch| touch.borrow().panned)
 }
 
 pub(crate) fn start_pan() {
@@ -157,4 +174,19 @@ fn step_momentum(token: u32, velocity: (f64, f64), last: Option<f64>) {
         }
     });
     let _ = window.request_animation_frame(callback.unchecked_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touch_draws;
+
+    #[test]
+    fn a_finger_scrolls_once_a_pen_has_been_seen() {
+        assert!(touch_draws(false, false, "pen"));
+        assert!(!touch_draws(true, false, "pen"));
+        assert!(!touch_draws(true, false, "eraser"));
+        assert!(touch_draws(true, false, "lasso"));
+        assert!(touch_draws(true, true, "pen"));
+        assert!(!touch_draws(false, true, "comment"));
+    }
 }

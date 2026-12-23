@@ -113,7 +113,7 @@ async fn spawn_server_with_config(pool: PgPool, config: Config) -> String {
     spawn_server_with_state(state).await
 }
 
-async fn spawn_server_with_state(state: AppState) -> String {
+pub async fn spawn_server_with_state(state: AppState) -> String {
     let router = app::create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

@@ -20,12 +20,14 @@ pub(crate) struct Pins {
     width: f64,
     threads: Vec<Thread>,
     draft: Option<(f32, f32)>,
+    pub(crate) marks: Vec<crate::marks::Drawn>,
     me: Me,
 }
 
 #[derive(Clone, PartialEq)]
 struct Thread {
     id: CommentId,
+    quoted: bool,
     at: (f32, f32),
     root: Comment,
     replies: Vec<(CommentId, Comment)>,
@@ -97,6 +99,7 @@ pub(crate) fn publish(page: &mut PageSurface, doc: &InkstoneDocument, inner: &Dr
             replies.sort_by_key(|(reply_id, reply)| (reply.created_at_ms, *reply_id));
             Thread {
                 id,
+                quoted: doc.marks.contains_key(&id),
                 at,
                 root: doc.comments[&id].clone(),
                 replies,
@@ -118,6 +121,12 @@ pub(crate) fn publish(page: &mut PageSurface, doc: &InkstoneDocument, inner: &Dr
             width,
             threads,
             draft,
+            marks: crate::marks::draw(
+                page,
+                doc,
+                inner.text_client_state.as_ref(),
+                inner.editing_block,
+            ),
             me: Me {
                 id: inner
                     .auth_user
@@ -294,6 +303,7 @@ pub(crate) fn layer(ui: Ui) -> impl IntoView {
                 format!("left: {}px; top: {}px", pins.offset.0, pins.offset.1)
             })
         >
+            {crate::marks::layer(crate::marks::drawn(ui))}
             <For each=visible key=|id| *id let:id>
                 {pin(ui, id)}
             </For>
@@ -322,9 +332,12 @@ fn pin(ui: Ui, id: CommentId) -> impl IntoView {
     view! {
         <button
             class=move || {
-                let resolved = thread.with(|t| t.as_ref().is_some_and(|t| t.root.resolved));
+                let (resolved, quoted) = thread.with(|t| {
+                    t.as_ref().map_or((false, false), |t| (t.root.resolved, t.quoted))
+                });
                 format!(
-                    "comment-pin{}{}",
+                    "comment-pin{}{}{}",
+                    if quoted { " quoted" } else { "" },
                     if open() { " open" } else { "" },
                     if resolved { " resolved" } else { "" },
                 )
@@ -796,6 +809,10 @@ pub(crate) fn list(ui: Ui) -> impl IntoView {
                         .into_any()
                 }
             }}
+            {crate::marks::list(
+                crate::marks::drawn(ui),
+                Signal::derive(move || ui.comments.with(|pins| pins.me.can_comment)),
+            )}
         </div>
     }
 }

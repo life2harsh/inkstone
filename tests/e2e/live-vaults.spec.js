@@ -27,6 +27,7 @@ test('anyone can make a second vault from the UI', async ({ page }) => {
   await page.locator('.first-vault-name').fill('Personal');
   const finish = page.locator('.onboarding-finish-btn');
   await ((await finish.count()) ? finish : page.getByRole('button', { name: 'Continue' })).click();
+  await page.locator('.vault-access-choice[data-protection="private"]').click();
   await expect(page.locator('.page-surface')).toBeVisible({ timeout: 30_000 });
   const sidebar = async () => {
     const toggle = page.locator('.sidebar-toggle-btn');

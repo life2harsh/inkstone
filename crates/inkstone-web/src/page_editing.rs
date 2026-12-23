@@ -436,6 +436,24 @@ impl Driver {
         }
     }
 
+    pub(crate) fn leave_block(&self, block_id: BlockId) {
+        let doc = {
+            let inner = self.0.borrow();
+            Driver::effective_document(&inner)
+        };
+        let abandoned = doc.blocks.len() > 1
+            && matches!(
+                doc.get_block(block_id).map(|block| &block.content),
+                Some(BlockContent::Markdown { text }) if text.trim().is_empty()
+            )
+            && !self.block_has_ink(&doc, block_id);
+        if abandoned {
+            self.drop_block(block_id);
+        } else {
+            self.normalize_block(block_id);
+        }
+    }
+
     /// Opens `block_id` for editing with the caret at `caret`, first giving
     /// each element of a multi-element block its own block so only the
     /// clicked element turns into source.
@@ -741,6 +759,7 @@ impl Driver {
                 self.history_boundary();
                 match page_text::enter_action(&value, start) {
                     EnterAction::Default => false,
+                    EnterAction::Ignore => true,
                     EnterAction::Replace { text, caret } => {
                         self.commit_source(textarea, target);
                         self.replace_source(textarea, target, &text, caret);

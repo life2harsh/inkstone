@@ -456,6 +456,48 @@ pub struct ChangePasswordRequest {
     pub passphrase_envelope: RecoveryEnvelopeRequest,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PasskeyResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub unlocks: bool,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasswordRequest {
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyCeremony {
+    pub ceremony_id: Uuid,
+    pub options: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinishPasskeyRequest {
+    pub ceremony_id: Uuid,
+    pub name: String,
+    pub credential: serde_json::Value,
+    pub envelope: Option<crate::crypto::Ciphertext>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyLoginRequest {
+    pub ceremony_id: Uuid,
+    pub credential: serde_json::Value,
+    pub device_id: Uuid,
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyLoginResponse {
+    pub user: AuthUserResponse,
+    pub envelope: Option<crate::crypto::Ciphertext>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenericMessageResponse {
     pub message: String,
@@ -490,6 +532,14 @@ pub struct DeviceResponse {
     pub last_seen_at: chrono::DateTime<chrono::Utc>,
     pub current: bool,
     pub sessions: Vec<SessionResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedAppResponse {
+    pub id: Uuid,
+    pub client_name: String,
+    pub vault_ids: Vec<Uuid>,
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7,8 +7,8 @@ use crate::{
     local_graph::{GraphNodeKind, LocalGraph},
     markdown_render,
     page_export::ExportFormat,
-    persistence_state, save_label, search, shortcut_label, sync_status_text, vaults,
-    viewport_width,
+    persistence_state, save_label, search, shortcut_label, sync_label, vaults, viewport_width,
+    waiting_changes,
 };
 use inkstone_client::{ClientEvent, SessionPhase};
 use inkstone_workspace::WorkspaceEntry;
@@ -54,8 +54,7 @@ pub(crate) struct Create {
 struct Footer {
     local: bool,
     dot: &'static str,
-    phase: String,
-    sync: &'static str,
+    sync: String,
     error: Option<String>,
     retry: bool,
     index_error: Option<String>,
@@ -68,6 +67,7 @@ struct Header {
     note: bool,
     sidebar_open: bool,
     live: Option<(bool, usize)>,
+    share: bool,
     presence: Option<String>,
 }
 
@@ -152,6 +152,7 @@ pub(crate) struct Ui {
     header: RwSignal<Header>,
     save: RwSignal<Option<(String, &'static str)>>,
     pub menu_open: RwSignal<bool>,
+    pub palette: RwSignal<bool>,
     pub export_open: RwSignal<bool>,
     pub query: RwSignal<String>,
     pub tag: RwSignal<Option<(String, Vec<String>)>>,
@@ -303,6 +304,7 @@ pub(crate) fn shell(root: &web_sys::Element) -> web_sys::HtmlElement {
                         }}
                         {crate::settings::view(ui)}
                         {crate::vaults::new_vault_view(ui)}
+                        {crate::palette::view()}
                     }
                 })
                 .forget();
@@ -392,13 +394,31 @@ pub(crate) fn publish(driver: &Driver, inner: &DriverInner) {
 
     let phase = inner.client_state.phase();
     let error = inner.sync_error.clone().or(inner.auth_error.clone());
+    let saving = save_label(inner).is_none() && inner.selected_path.is_some();
+    let offline = !inner.local_mode
+        && (phase == SessionPhase::Offline
+            || web_sys::window().is_some_and(|window| !window.navigator().on_line()));
+    let waiting = waiting_changes(inner);
+    let attention = inner.sync_error.is_some() || phase == SessionPhase::Error;
     put(
         ui.footer,
         Footer {
             local: inner.local_mode,
-            dot: persistence_state(&save_label(inner).unwrap_or_default()),
-            phase: format!("{phase:?}"),
-            sync: sync_status_text(inner, phase),
+            dot: if attention {
+                "error"
+            } else if saving || offline || (waiting > 0 && !inner.local_mode) {
+                "pending"
+            } else {
+                "ok"
+            },
+            sync: sync_label(
+                inner.local_mode,
+                attention,
+                saving,
+                offline,
+                waiting,
+                matches!(phase, SessionPhase::Live | SessionPhase::Closed),
+            ),
             retry: error.is_some() && phase == SessionPhase::Offline && inner.auth_error.is_none(),
             error,
             index_error: inner.index_error.clone(),
@@ -424,6 +444,7 @@ pub(crate) fn publish(driver: &Driver, inner: &DriverInner) {
             sidebar_open: inner.sidebar_open,
             live: (note && !inner.local_mode)
                 .then(|| (live::enabled(), driver.live_direct_count())),
+            share: !inner.local_mode && inner.public_view.is_none() && inner.guest_name.is_none(),
             presence: match (active.len(), inking) {
                 (0, _) => None,
                 (count, 0) => Some(format!("{count} collaborator(s) editing text")),
@@ -458,7 +479,7 @@ pub(crate) fn publish(driver: &Driver, inner: &DriverInner) {
     );
     put(ui.panel, panel_of(ui.tab.get_untracked(), inner));
 
-    let modal = inner.settings_open || inner.new_vault.is_some();
+    let modal = inner.settings_open || inner.new_vault.is_some() || ui.palette.get_untracked();
     let closed_drawer = viewport_width() <= 760.0 && !inner.sidebar_open;
     SHELL.with(|shell| {
         let Some(app) = shell.get() else { return };
@@ -752,7 +773,7 @@ fn vault_menu(ui: Ui) -> impl IntoView {
     let commands = [
         ("new", "plus", "New vault"),
         ("share", "users", "Share this vault"),
-        ("settings", "settings", "Vault settings"),
+        ("settings", "settings", "Settings"),
     ]
     .map(|(action, icon, label)| {
         view! {
@@ -1081,7 +1102,7 @@ fn tree(ui: Ui) -> impl IntoView {
     }
 }
 
-fn autofocus() -> NodeRef<html::Input> {
+pub(crate) fn autofocus() -> NodeRef<html::Input> {
     let input = NodeRef::<html::Input>::new();
     Effect::new(move |_| {
         if let Some(input) = input.get() {
@@ -1362,23 +1383,12 @@ fn rename_input(ui: Ui, path: String, name: String) -> impl IntoView {
 fn footer(ui: Ui) -> impl IntoView {
     move || {
         let footer = ui.footer.get();
-        let status = if footer.local {
-            view! {
-                <span class="status-dot" data-state=footer.dot></span>
-                <span>"Stored on this device"</span>
-            }
-            .into_any()
-        } else {
-            view! {
-                <span class=format!("phase-badge phase-{}", footer.phase.to_lowercase())>
-                    {footer.phase.clone()}
-                </span>
-            }
-            .into_any()
+        let status = view! {
+            <span class="status-dot" data-state=footer.dot></span>
+            <span class="sync-status" role="status">{footer.sync.clone()}</span>
         };
         let synced = (!footer.local).then(|| {
             view! {
-                <div class="sync-status" role="status">{footer.sync}</div>
                 {footer.error.clone().map(|error| view! { <div class="sync-error" role="alert">{error}</div> })}
                 {footer.retry.then(|| view! {
                     <button
@@ -1406,17 +1416,9 @@ fn footer(ui: Ui) -> impl IntoView {
                         class="settings-open-btn"
                         aria-haspopup="dialog"
                         data-focus-key="settings-open"
-                        aria-label="Vault settings"
-                        title="Vault settings"
-                        on:click=|_| {
-                            let driver = driver();
-                            let mut inner = driver.0.borrow_mut();
-                            inner.settings_open = true;
-                            inner.pending_focus_key = Some("settings-content".into());
-                            drop(inner);
-                            driver.render();
-                            driver.refresh_settings_data();
-                        }
+                        aria-label="Settings"
+                        title="Settings"
+                        on:click=|_| crate::settings::open(false)
                     >
                         {svg("settings", "icon")}
                     </button>
@@ -1481,9 +1483,9 @@ fn header(ui: Ui) -> impl IntoView {
             <div class="topbar-actions">
                 <button
                     class="topbar-search-btn"
-                    aria-label="Search pages"
+                    aria-label="Search and commands"
                     data-focus-key="quick-search"
-                    on:click=|_| quick_search(false)
+                    on:click=|_| crate::palette::toggle()
                 >
                     {svg("search", "icon")}
                     <span>"Search"</span>
@@ -1523,6 +1525,20 @@ fn header(ui: Ui) -> impl IntoView {
                         .with(|header| header.presence.clone())
                         .map(|text| view! { <span class="collaborator-presence">{text}</span> })
                 }}
+                {move || ui.header.with(|header| header.share).then(|| view! {
+                    <button
+                        class="share-btn"
+                        aria-label="Share"
+                        title="Share this vault"
+                        aria-haspopup="dialog"
+                        aria-keyshortcuts="Alt+S"
+                        data-focus-key="share"
+                        on:click=|_| crate::settings::open(true)
+                    >
+                        {svg("users", "icon")}
+                        <span>"Share"</span>
+                    </button>
+                })}
                 {move || note.get().then(|| mode_bar(ui))}
             </div>
         </header>
@@ -1661,23 +1677,6 @@ fn export_item(ui: Ui, format: ExportFormat) -> impl IntoView {
             <strong>{format.title()}</strong>
             <span>{format.detail()}</span>
         </button>
-    }
-}
-
-pub(crate) fn quick_search(open: bool) {
-    let driver = driver();
-    if open || viewport_width() <= 760.0 {
-        driver.0.borrow_mut().sidebar_open = true;
-        driver.render();
-    }
-    if let Some(input) = document()
-        .query_selector(".search-input")
-        .ok()
-        .flatten()
-        .and_then(|input| input.dyn_into::<web_sys::HtmlInputElement>().ok())
-    {
-        let _ = input.focus();
-        input.select();
     }
 }
 

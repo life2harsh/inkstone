@@ -28,6 +28,7 @@ enum Screen {
     Unlock {
         envelope: bool,
         recovering: bool,
+        passkey: bool,
     },
 }
 
@@ -38,6 +39,7 @@ pub(crate) struct Auth {
     recovery: Option<String>,
     error: Option<String>,
     notice: Option<String>,
+    passkey_busy: bool,
 }
 
 pub(crate) fn snapshot(inner: &DriverInner) -> Option<Auth> {
@@ -74,6 +76,7 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Option<Auth> {
             _ => Screen::Unlock {
                 envelope: inner.needs_key_envelope,
                 recovering: inner.pending_password.is_some(),
+                passkey: inner.locked_by_passkey,
             },
         }
     };
@@ -83,6 +86,7 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Option<Auth> {
         recovery: inner.recovery_key_display.clone(),
         error,
         notice: inner.auth_notice.clone(),
+        passkey_busy: inner.passkey_busy,
     })
 }
 
@@ -265,6 +269,7 @@ fn screen(ui: Ui, screen: Screen) -> AnyView {
                     </button>
                 </p>
             });
+            let busy = pick(ui, |auth| auth.passkey_busy);
             let heading = match (invite, creating) {
                 (true, _) => "Accept workspace invitation",
                 (false, true) => "Create your account",
@@ -299,6 +304,7 @@ fn screen(ui: Ui, screen: Screen) -> AnyView {
                     {fields}
                     <button class="auth-login-btn">"Sign in"</button>
                     <button class="request-password-reset-btn text-btn">"Forgot your password?"</button>
+                    {crate::passkeys::sign_in_button(Signal::derive(move || busy.get().unwrap_or(false)))}
                 }
                 .into_any()
             };
@@ -318,15 +324,23 @@ fn screen(ui: Ui, screen: Screen) -> AnyView {
         }
         .into_any(),
         Screen::AwaitingKey => view! {
-            <h2>"Awaiting key approval"</h2>
-            <p class="invite-notice">"Waiting for the workspace owner to let this device in. Reload once they have."</p>
+            <h2>"You're almost in"</h2>
+            <p class="invite-notice" role="status">"The vault owner needs to approve this device. Keep this page open and your notes appear as soon as they do."</p>
             {logout()}
         }
         .into_any(),
-        Screen::Unlock { envelope, recovering } => view! {
-            <h2>{if envelope { "Finish securing this workspace" } else { "Unlock your notes" }}</h2>
+        Screen::Unlock { envelope, recovering, passkey } => view! {
+            <h2>{if passkey {
+                "Signed in. Your notes are still locked."
+            } else if envelope {
+                "Finish securing this workspace"
+            } else {
+                "Unlock your notes"
+            }}</h2>
             <p class="auth-subtitle">
-                {if recovering {
+                {if passkey && !recovering {
+                    "This passkey signs you in but can't unlock your notes here. Nothing is lost. Enter your password. If you reset your password, use your recovery key below."
+                } else if recovering {
                     "Your password changed since your notes were locked. Enter your recovery key to unlock them."
                 } else {
                     "Enter your password to unlock your notes on this device."

@@ -5,14 +5,27 @@ use crate::{
 };
 use leptos::prelude::*;
 
-const CATEGORIES: [&str; 7] = [
-    "General",
-    "Appearance",
-    "Sharing",
-    "Password & Recovery",
-    "Sync & Storage",
-    "Devices & Security",
-    "Export",
+const SHARE: &str = "Share";
+
+const CATEGORIES: [(&str, &[(&str, &str)]); 2] = [
+    (
+        "Account",
+        &[
+            ("Appearance", "Appearance"),
+            ("Password & Recovery", "Password and recovery"),
+            ("Devices & Security", "Signed-in devices"),
+            ("Connected apps", "Connected apps"),
+        ],
+    ),
+    (
+        "Vault",
+        &[
+            ("General", "Name and description"),
+            ("Sharing", "People and sharing"),
+            ("Sync & Storage", "Saving and sync"),
+            ("Export", "Export and import"),
+        ],
+    ),
 ];
 
 #[derive(Clone, PartialEq)]
@@ -72,6 +85,10 @@ pub(crate) struct Settings {
     status: String,
     cache: String,
     devices: Vec<Device>,
+    apps: Vec<(String, String, String)>,
+    passkeys: Vec<inkstone_core::protocol::PasskeyResponse>,
+    passkey_busy: bool,
+    passkey_message: Option<Result<String, String>>,
 }
 
 fn stamp(at: &chrono::DateTime<chrono::Utc>) -> String {
@@ -228,6 +245,33 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Settings {
             "About {size} on this device, {} items.",
             inner.entries.len()
         ),
+        passkeys: inner.passkeys.clone(),
+        passkey_busy: inner.passkey_busy,
+        passkey_message: inner.passkey_message.clone(),
+        apps: inner
+            .connected_apps
+            .iter()
+            .map(|app| {
+                let vaults = app
+                    .vault_ids
+                    .iter()
+                    .filter_map(|id| inner.vault_names.get(id))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let used = app
+                    .last_used_at
+                    .as_ref()
+                    .map_or("not used yet".to_string(), |at| {
+                        format!("last used {}", stamp(at))
+                    });
+                (
+                    app.id.to_string(),
+                    app.client_name.clone(),
+                    format!("{vaults} · {used}"),
+                )
+            })
+            .collect(),
         devices: inner
             .devices
             .iter()
@@ -260,10 +304,31 @@ pub(crate) fn snapshot(inner: &DriverInner) -> Settings {
     }
 }
 
+pub(crate) fn open(share: bool) {
+    let driver = driver();
+    {
+        let mut inner = driver.0.borrow_mut();
+        if share {
+            inner.settings_category = SHARE.into();
+        } else if inner.settings_category == SHARE {
+            inner.settings_category = "General".into();
+        }
+        inner.settings_open = true;
+        inner.pending_focus_key = Some("settings-content".into());
+    }
+    driver.render();
+    driver.refresh_settings_data();
+}
+
 pub(crate) fn close() {
-    driver().0.borrow_mut().settings_open = false;
+    let share = {
+        let driver = driver();
+        let mut inner = driver.0.borrow_mut();
+        inner.settings_open = false;
+        inner.settings_category == SHARE
+    };
     refresh();
-    focus_soon("settings-open");
+    focus_soon(if share { "share" } else { "settings-open" });
 }
 
 fn pick(category: &'static str) {
@@ -282,19 +347,45 @@ pub(crate) fn view(ui: Ui) -> impl IntoView {
         let name = ui
             .settings
             .with_untracked(|s| s.as_ref().map(|s| s.name.clone()));
-        let tabs = CATEGORIES.map(|tab| {
-            let active = tab == category;
-            view! {
-                <button
-                    class=if active { "settings-category active" } else { "settings-category" }
-                    data-settings-category=tab
-                    aria-current=if active { "page" } else { "false" }
-                    on:click=move |_| pick(tab)
-                >
-                    {tab}
-                </button>
+        let share = category == SHARE;
+        request_animation_frame(|| {
+            if let Ok(Some(tab)) = document().query_selector(".settings-category.active") {
+                let options = web_sys::ScrollIntoViewOptions::new();
+                options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                options.set_inline(web_sys::ScrollLogicalPosition::Center);
+                tab.scroll_into_view_with_scroll_into_view_options(&options);
             }
         });
+        let label = CATEGORIES
+            .iter()
+            .flat_map(|(_, tabs)| tabs.iter())
+            .find(|(key, _)| *key == category)
+            .map_or("", |(_, label)| label);
+        let tabs = CATEGORIES.map(|(group, tabs)| {
+            let buttons = tabs.iter().map(|&(tab, label)| {
+                let active = tab == category;
+                view! {
+                    <button
+                        class=if active { "settings-category active" } else { "settings-category" }
+                        data-settings-category=tab
+                        aria-current=if active { "page" } else { "false" }
+                        on:click=move |_| pick(tab)
+                    >
+                        {label}
+                    </button>
+                }
+            });
+            view! {
+                <div class="settings-group" role="group" aria-label=group>
+                    <span class="settings-group-name">{group}</span>
+                    {buttons.collect_view()}
+                </div>
+            }
+        });
+        let title_text = move || match title.get() {
+            Some(name) if share => format!("Share “{name}”"),
+            _ => "Settings".to_string(),
+        };
         Some(view! {
             <div
                 class="settings-backdrop"
@@ -304,22 +395,33 @@ pub(crate) fn view(ui: Ui) -> impl IntoView {
                     }
                 }
             >
-                <section class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+                <section
+                    class=if share { "settings-dialog share-dialog" } else { "settings-dialog" }
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="settings-title"
+                >
                     <header class="settings-header">
                         <div>
-                            <h2 id="settings-title">"Vault Settings"</h2>
-                            <p>{move || title.get()}</p>
+                            <h2 id="settings-title">{title_text}</h2>
+                            <p>{move || if share {
+                                Some("Sharing covers every note in this vault.".to_string())
+                            } else {
+                                title.get()
+                            }}</p>
                         </div>
-                        <button class="settings-close-btn" aria-label="Close vault settings" on:click=|_| close()>
+                        <button class="settings-close-btn" aria-label="Close" on:click=|_| close()>
                             "Close"
                         </button>
                     </header>
                     <div class="settings-layout">
-                        <nav class="settings-categories" aria-label="Settings categories">
-                            {tabs.into_iter().collect_view()}
-                        </nav>
+                        {(!share).then(|| view! {
+                            <nav class="settings-categories" aria-label="Settings categories">
+                                {tabs.into_iter().collect_view()}
+                            </nav>
+                        })}
                         <div class="settings-content" tabindex="-1" data-focus-key="settings-content">
-                            <h3>{category.clone()}</h3>
+                            {(!share).then_some(view! { <h3>{label}</h3> })}
                             {section(ui, &category, name.unwrap_or_default())}
                         </div>
                     </div>
@@ -334,6 +436,10 @@ fn pick_field<T: PartialEq + Clone + Send + Sync + 'static>(
     field: fn(&Settings) -> T,
 ) -> Memo<Option<T>> {
     Memo::new(move |_| ui.settings.with(|s| s.as_ref().map(field)))
+}
+
+fn select_all(event: web_sys::FocusEvent) {
+    event_target::<web_sys::HtmlInputElement>(&event).select();
 }
 
 fn description(text: &'static str) -> impl IntoView {
@@ -368,41 +474,16 @@ fn section(ui: Ui, category: &str, name: String) -> AnyView {
     let flags = pick_field(ui, |s| (s.local, s.owner, s.can_invite));
     let local = move || flags.get().is_some_and(|(local, ..)| local);
     match category {
-        "General" => {
-            let text = ui.settings.with_untracked(|s| s.as_ref().map(|s| s.description.clone()));
-            view! {
-                {description("Name and describe this vault.")}
-                <label for="workspace-name-setting">"Vault name"</label>
-                <input id="workspace-name-setting" class="workspace-name-setting" prop:value=name />
-                <label for="workspace-description-setting">"Description"</label>
-                <textarea
-                    id="workspace-description-setting"
-                    class="workspace-description-setting"
-                    prop:value=text.unwrap_or_default()
-                ></textarea>
-                <button class="save-workspace-settings-btn settings-row-action">"Save vault details"</button>
-                {move || flags.get().filter(|(local, ..)| !local).map(|(_, owner, _)| view! {
-                    <button class="create-workspace-btn settings-row-action">"New vault…"</button>
-                    {owner.then(|| view! {
-                        <button class="delete-workspace-btn settings-row-action danger-action">
-                            "Delete this vault"
-                        </button>
-                    })}
-                })}
-            }
-            .into_any()
-        }
-        "Appearance" => view! {
-            {description("Make Inkstone look the way you like.")}
-            <div class="prefs-row">
-                <span class="prefs-label">"Theme"</span>
-                {theme::control("theme-control settings-theme-control")}
-            </div>
-            {prefs::controls(|| driver().layout_page())}
-            <p class="settings-note">"In dark themes, black ink shows as white so it stays readable."</p>
+        "Sharing" | SHARE => sharing(ui).into_any(),
+        "Export" => view! {
+            {description("Download everything as a ZIP of Markdown files and attachments.")}
+            <button class="export-vault-btn settings-row-action">"Download complete vault"</button>
+            <label class="settings-row-action vault-import-label">
+                "Import versioned vault archive"
+                <input class="vault-import-input" type="file" accept=".zip,application/zip" />
+            </label>
         }
         .into_any(),
-        "Sharing" => sharing(ui).into_any(),
         "Password & Recovery" => {
             let fields = [
                 ("current-password", "Current password", "current-password"),
@@ -428,9 +509,29 @@ fn section(ui: Ui, category: &str, name: String) -> AnyView {
                 {fields.into_iter().collect_view()}
                 <button class="change-password-btn">"Change password"</button>
                 {messages(ui, "status")}
+                {(!ui.settings.with_untracked(|s| s.as_ref().is_some_and(|s| s.local))).then(|| {
+                    let passkeys = pick_field(ui, |s| s.passkeys.clone());
+                    let busy = pick_field(ui, |s| s.passkey_busy);
+                    let message = pick_field(ui, |s| s.passkey_message.clone());
+                    crate::passkeys::settings_section(
+                        Signal::derive(move || passkeys.get().unwrap_or_default()),
+                        Signal::derive(move || busy.get().unwrap_or(false)),
+                        Signal::derive(move || message.get().flatten()),
+                    )
+                })}
             }
             .into_any()
         }
+        "Appearance" => view! {
+            {description("Make Inkstone look the way you like.")}
+            <div class="prefs-row">
+                <span class="prefs-label">"Theme"</span>
+                {theme::control("theme-control settings-theme-control")}
+            </div>
+            {prefs::controls(|| driver().layout_page())}
+            <p class="settings-note">"In dark themes, black ink shows as white so it stays readable."</p>
+        }
+        .into_any(),
         "Sync & Storage" => {
             let status = pick_field(ui, |s| (s.status.clone(), s.cache.clone()));
             view! {
@@ -446,6 +547,29 @@ fn section(ui: Ui, category: &str, name: String) -> AnyView {
                 {move || (!local()).then(|| view! {
                     <button class="retry-sync-btn settings-row-action">"Retry encrypted sync"</button>
                 })}
+            }
+            .into_any()
+        }
+        "Connected apps" => {
+            let apps = pick_field(ui, |s| s.apps.clone());
+            let url = format!("{}/mcp", window().location().origin().unwrap_or_default());
+            view! {
+                {description("Claude, ChatGPT and other AI apps you let into your connected vaults. They can read, write and mark up notes there. Private vaults stay out of reach.")}
+                {move || {
+                    let apps = apps.get().unwrap_or_default();
+                    if apps.is_empty() {
+                        return view! { <p class="settings-note">"No apps connected yet."</p> }.into_any();
+                    }
+                    apps.into_iter().map(|(id, name, detail)| view! {
+                        <div class="settings-member-row connected-app">
+                            <span><strong>{name}</strong><small>{detail}</small></span>
+                            {row_action("disconnect-app", id, "Disconnect")}
+                        </div>
+                    }).collect_view().into_any()
+                }}
+                <h4>"Connect an app"</h4>
+                <p class="settings-help">"In Claude or ChatGPT, add a custom connector with this address, then sign in and choose which vaults it may use."</p>
+                <input class="connector-url" readonly aria-label="Connector address" prop:value=url on:focus=select_all />
             }
             .into_any()
         }
@@ -478,27 +602,30 @@ fn section(ui: Ui, category: &str, name: String) -> AnyView {
             }
             .into_any()
         }
-        "Export" => view! {
-            {description("Download everything as a ZIP of Markdown files and attachments.")}
-            <button class="export-vault-btn settings-row-action">"Download complete vault"</button>
-            <label class="settings-row-action vault-import-label">
-                "Import versioned vault archive"
-                <input class="vault-import-input" type="file" accept=".zip,application/zip" />
-            </label>
+        _ => {
+            let text = ui.settings.with_untracked(|s| s.as_ref().map(|s| s.description.clone()));
+            view! {
+                {description("Name and describe this vault.")}
+                <label for="workspace-name-setting">"Vault name"</label>
+                <input id="workspace-name-setting" class="workspace-name-setting" prop:value=name />
+                <label for="workspace-description-setting">"Description"</label>
+                <textarea
+                    id="workspace-description-setting"
+                    class="workspace-description-setting"
+                    prop:value=text.unwrap_or_default()
+                ></textarea>
+                <button class="save-workspace-settings-btn settings-row-action">"Save vault details"</button>
+                {move || flags.get().filter(|(local, ..)| !local).map(|(_, owner, _)| view! {
+                    <button class="create-workspace-btn settings-row-action">"New vault…"</button>
+                    {owner.then(|| view! {
+                        <button class="delete-workspace-btn settings-row-action danger-action">
+                            "Delete this vault"
+                        </button>
+                    })}
+                })}
+            }
+            .into_any()
         }
-        .into_any(),
-        _ => view! {
-            {description("Settings for this vault.")}
-            <dl class="settings-details">
-                <dt>"Vault name"</dt>
-                <dd>{name}</dd>
-                <dt>"Mode"</dt>
-                <dd>{move || if local() { "Local only" } else { "Encrypted sync" }}</dd>
-                <dt>"Members"</dt>
-                <dd>{move || if local() { "Not applicable" } else { "Managed in Sharing" }}</dd>
-            </dl>
-        }
-        .into_any(),
     }
 }
 
@@ -595,7 +722,6 @@ fn access_view(access: Access) -> impl IntoView {
         {choices}
         {actions}
         {access.status.map(|status| view! { <p class="copy-status" role="status">{status}</p> })}
-        <h4>"People with access"</h4>
     }
 }
 
@@ -661,7 +787,7 @@ fn sharing(ui: Ui) -> impl IntoView {
             };
             view! {
                 <div class="invite-form">
-                    <label for="settings-invite-email">"Invite email"</label>
+                    <label for="settings-invite-email">"Invite by email"</label>
                     <input id="settings-invite-email" class="invite-email" type="email" autocomplete="email" prop:value=email />
                     <div class="invite-options">
                         {select("invite-role", "Role", [("viewer", "Viewer"), ("editor", "Editor"), ("admin", "Admin")], role)}
@@ -675,10 +801,7 @@ fn sharing(ui: Ui) -> impl IntoView {
         })
     };
     view! {
-        {move || access.get().flatten().map(access_view)}
-        <div class="settings-member-list">{member_rows}</div>
         {invite_form}
-        {app_view}
         {move || link.get().map(|(url, status)| view! {
             {url.map(|url| view! {
                 <textarea class="invite-url" readonly aria-label="Invitation share URL" prop:value=url></textarea>
@@ -686,6 +809,10 @@ fn sharing(ui: Ui) -> impl IntoView {
             })}
             {status.map(|status| view! { <p class="copy-status" role="status">{status}</p> })}
         })}
+        <h4>"People with access"</h4>
+        <div class="settings-member-list">{member_rows}</div>
+        {move || access.get().flatten().map(access_view)}
+        {app_view}
         {move || can_invite.get().unwrap_or(false).then(|| {
             let (requests, invitations) = pending.get().unwrap_or_default();
             view! {
@@ -708,7 +835,7 @@ fn sharing(ui: Ui) -> impl IntoView {
                 }).collect_view()}
             }
         })}
-        <button class="settings-row-action danger-action" data-membership-action="leave">"Leave workspace"</button>
+        <button class="settings-row-action danger-action" data-membership-action="leave">"Leave vault"</button>
         {messages(ui, "alert")}
     }
 }

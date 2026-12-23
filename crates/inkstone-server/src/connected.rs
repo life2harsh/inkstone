@@ -4,7 +4,9 @@ use std::path::Path;
 use base64::Engine;
 use inkstone_core::crypto;
 use inkstone_core::document::InkstoneDocument;
-use inkstone_core::{DocId, DocumentUpdate, SyncedDocumentSnapshot, UpdateId};
+use inkstone_core::{
+    CollaborativeTextState, DocId, DocumentUpdate, SyncedDocumentSnapshot, TextReplicaId, UpdateId,
+};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -145,6 +147,18 @@ pub async fn read_doc(
     workspace_id: Uuid,
     doc_id: Uuid,
 ) -> AppResult<InkstoneDocument> {
+    read_doc_text(state, key, workspace_id, doc_id, TextReplicaId(1))
+        .await
+        .map(|(document, _)| document)
+}
+
+pub async fn read_doc_text(
+    state: &AppState,
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    doc_id: Uuid,
+    replica: TextReplicaId,
+) -> AppResult<(InkstoneDocument, CollaborativeTextState)> {
     let corrupt =
         |error: String| AppError::Internal(format!("Vault content is unreadable: {error}"));
     let snapshot: Option<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
@@ -154,7 +168,6 @@ pub async fn read_doc(
     .bind(doc_id)
     .fetch_optional(&state.db)
     .await?;
-    let base_seq = snapshot.as_ref().map_or(0, |row| row.0);
     let snapshot = snapshot
         .map(|(seq, ciphertext, nonce)| {
             crypto::open(
@@ -167,9 +180,12 @@ pub async fn read_doc(
                 serde_json::from_slice::<SyncedDocumentSnapshot>(&bytes)
                     .map_err(|error| error.to_string())
             })
+            .map(|snapshot| (seq, snapshot))
         })
         .transpose()
-        .map_err(corrupt)?;
+        .map_err(corrupt)?
+        .filter(|(_, snapshot)| snapshot.complete);
+    let (base_seq, snapshot) = snapshot.map_or((0, None), |(seq, snapshot)| (seq, Some(snapshot)));
     let rows: Vec<(Uuid, Vec<u8>, Vec<u8>)> = sqlx::query_as(
         "SELECT update_id, encrypted_update, nonce FROM doc_updates
          WHERE doc_id = $1 AND seq > $2 ORDER BY seq",
@@ -195,7 +211,12 @@ pub async fn read_doc(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(corrupt)?;
-    inkstone_core::replay_document(DocId(doc_id), snapshot, updates).map_err(corrupt)
+    let (document, mut text) =
+        inkstone_core::replay_document_with_text(DocId(doc_id), snapshot, updates, replica)
+            .map_err(corrupt)?;
+    text.seed_targets(&document)
+        .map_err(|error| corrupt(error.to_string()))?;
+    Ok((document, text))
 }
 
 #[cfg(test)]

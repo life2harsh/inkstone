@@ -69,14 +69,14 @@ test.describe('destructive encrypted live sync (test deployments only)', () => {
       await owner.locator('.auth-bootstrap-token').fill(requiredEnv('INKSTONE_E2E_BOOTSTRAP_TOKEN'));
       await owner.getByRole('button', { name: 'Create first account' }).click();
     } else {
-      await owner.getByRole('button', { name: 'Sign in' }).click();
+      await owner.getByRole('button', { name: 'Sign in', exact: true }).click();
     }
     await expect(owner.locator('.explorer-new-btn')).toBeVisible();
 
     await owner.locator('.explorer-new-btn').click();
     await owner.locator('.explorer-create-input').fill(sharedPath);
     await owner.locator('.explorer-create-input').press('Enter');
-    await expect(owner.locator('.phase-badge')).toHaveText('Live');
+    await expect(owner.locator('.sync-status')).toHaveText('Synced');
     await owner.locator('.document-title-input').fill('Shared encrypted note');
     await writeMarkdown(owner, '# Owner ciphertext');
 
@@ -94,7 +94,7 @@ test.describe('destructive encrypted live sync (test deployments only)', () => {
     await expect(invitee.locator(`.file-entry[data-path="${sharedPath}"]`)).toBeVisible();
     await invitee.locator(`.file-entry[data-path="${sharedPath}"] .file-select-btn`).click();
     await expect(invitee.locator('.document-title-input')).toHaveValue('Shared encrypted note');
-    await expect(invitee.locator('.phase-badge')).toHaveText('Live');
+    await expect(invitee.locator('.sync-status')).toHaveText('Synced');
 
     await writeMarkdown(invitee, '# Invitee live edit');
     await expect(renderedMarkdown(owner)).toHaveText('Invitee live edit');
@@ -104,9 +104,9 @@ test.describe('destructive encrypted live sync (test deployments only)', () => {
       const module = await import(moduleUrl);
       module.disconnect_sync_for_test();
     }, webModuleUrl);
-    await expect(owner.locator('.phase-badge')).toHaveText('Offline');
+    await expect(owner.locator('.sync-status')).toContainText('Offline');
     await writeMarkdown(invitee, '# Catch up after reconnect');
-    await expect(owner.locator('.phase-badge')).toHaveText('Live', { timeout: 20_000 });
+    await expect(owner.locator('.sync-status')).toHaveText('Synced', { timeout: 20_000 });
     await expect(renderedMarkdown(owner)).toHaveText('Catch up after reconnect');
 
     await invitee.locator(`.file-entry[data-path="${sharedPath}"]`).hover();
@@ -118,7 +118,7 @@ test.describe('destructive encrypted live sync (test deployments only)', () => {
     await invitee.locator('.explorer-new-btn').click();
     await invitee.locator('.explorer-create-input').fill(collaboratorPath);
     await invitee.locator('.explorer-create-input').press('Enter');
-    await expect(invitee.locator('.phase-badge')).toHaveText('Live', { timeout: 20_000 });
+    await expect(invitee.locator('.sync-status')).toHaveText('Synced', { timeout: 20_000 });
     await invitee.locator('.document-title-input').fill('Created by collaborator');
     await writeMarkdown(invitee, '# Discovered without reload');
 
@@ -152,7 +152,7 @@ test.describe('destructive encrypted live sync (test deployments only)', () => {
     }), invitedWorkspaceId)).toBeUndefined();
     await invitee.locator('.auth-email').fill(ownerEmail);
     await invitee.locator('.auth-password').fill(ownerPassword);
-    await invitee.getByRole('button', { name: 'Sign in' }).click();
+    await invitee.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(invitee.locator('.explorer-new-btn')).toBeVisible();
 
     await ownerContext.close();

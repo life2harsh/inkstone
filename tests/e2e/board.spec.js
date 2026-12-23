@@ -18,6 +18,7 @@ async function resetWorkspace(page) {
 
 async function openSidebar(page) {
   const toggle = page.locator('.sidebar-toggle-btn');
+  await expect(page.locator('.app-container')).toBeVisible();
   if (await toggle.isVisible() && !/sidebar-open/.test(await page.locator('.app-container').getAttribute('class'))) {
     await toggle.click();
   }

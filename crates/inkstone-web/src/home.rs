@@ -417,17 +417,15 @@ pub(crate) fn snapshot(inner: &DriverInner, tag: Option<&str>) -> Home {
     }
 }
 
-pub(crate) fn new_note() {
+pub(crate) fn new_note(board: bool) {
     let driver = crate::ui::driver();
+    let stem = if board { "Untitled board" } else { "Untitled" };
     let name = {
         let inner = driver.0.borrow();
-        if inner.client_state.has_pending_intent() {
-            return;
-        }
         (1..)
             .map(|n| match n {
-                1 => "Untitled".to_string(),
-                n => format!("Untitled {n}"),
+                1 => stem.to_string(),
+                n => format!("{stem} {n}"),
             })
             .find(|name| {
                 let path = format!("{name}.md");
@@ -438,8 +436,51 @@ pub(crate) fn new_note() {
             })
             .unwrap_or_default()
     };
+    new_file(&name, board);
+}
+
+pub(crate) fn new_file(name: &str, board: bool) {
+    let driver = crate::ui::driver();
+    if driver.0.borrow().client_state.has_pending_intent() {
+        return;
+    }
+    state().create.set(board.then_some(Create {
+        folder: false,
+        board: true,
+        parent: None,
+    }));
+    driver.create_file(name);
     state().create.set(None);
-    driver.create_file(&name);
+}
+
+pub(crate) fn today_note() {
+    let now = js_sys::Date::new_0();
+    let date = format!(
+        "{:04}-{:02}-{:02}",
+        now.get_full_year(),
+        now.get_month() + 1,
+        now.get_date()
+    );
+    let path = format!("Daily/{date}.md");
+    let driver = crate::ui::driver();
+    let exists = driver
+        .0
+        .borrow()
+        .entries
+        .iter()
+        .any(|entry| entry.path.as_str() == path);
+    state().reveal(&path);
+    if exists {
+        driver.select_entry(&path);
+    } else {
+        state().create.set(Some(Create {
+            folder: false,
+            board: false,
+            parent: Some("Daily".into()),
+        }));
+        driver.create_file(&date);
+        state().create.set(None);
+    }
 }
 
 fn open(path: &str) -> impl Fn(web_sys::MouseEvent) + 'static {
@@ -459,10 +500,16 @@ fn page(ui: Ui, home: Home) -> AnyView {
                 <p class="home-stats">{home.stats.clone()}</p>
             </div>
             {home.can_edit.then(|| view! {
-                <button class="home-new-btn" on:click=|_| new_note()>
-                    {svg("plus", "icon")}
-                    <span>"New note"</span>
-                </button>
+                <div class="home-actions">
+                    <button class="secondary-btn home-today-btn" aria-keyshortcuts="Alt+T" on:click=|_| today_note()>
+                        {svg("calendar", "icon")}
+                        <span>"Today"</span>
+                    </button>
+                    <button class="home-new-btn" on:click=|_| new_note(false)>
+                        {svg("plus", "icon")}
+                        <span>"New note"</span>
+                    </button>
+                </div>
             })}
         </header>
         {crate::ui::vault_strip(ui)}
@@ -477,7 +524,7 @@ fn page(ui: Ui, home: Home) -> AnyView {
                     <p>"Type, sketch with a pen, or drop in an image or PDF. Notes you make show up here."</p>
                     {home.can_edit.then(|| view! {
                         <div class="home-empty-actions">
-                            <button class="primary-btn" on:click=|_| new_note()>
+                            <button class="primary-btn" on:click=|_| new_note(false)>
                                 {svg("plus", "icon")}
                                 "Write your first note"
                             </button>

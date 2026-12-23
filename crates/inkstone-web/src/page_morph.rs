@@ -108,6 +108,9 @@ pub(crate) fn morph(
             }
             Some(current) if keep == Some(&current) => {
                 sync_attributes(&current, &node);
+                if current.tag_name() == "BUTTON" && own_text(&current) != own_text(&node) {
+                    current.set_text_content(node.text_content().as_deref());
+                }
                 let _ = current.set_attribute(SIG, &sig(&node));
                 current
             }

@@ -143,7 +143,7 @@ pub fn guest_may_request(method: &axum::http::Method, path: &str, workspace_id: 
     }
 }
 
-fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
@@ -272,14 +272,78 @@ pub async fn clear_rate_limit(state: &AppState, scope: &str, client_key: &str) {
 pub fn client_key(headers: &axum::http::HeaderMap, discriminator: &str) -> String {
     // Only accept a single syntactically valid address. In particular, never trust
     // the attacker-controlled first element of a forwarded chain.
-    let address = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"]
-        .into_iter()
-        .find_map(|name| {
-            let value = headers.get(name)?.to_str().ok()?.trim();
-            (!value.contains(',') && value.parse::<std::net::IpAddr>().is_ok()).then_some(value)
-        })
+    let address = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.parse::<std::net::IpAddr>().is_ok())
         .unwrap_or("direct");
     format!("{address}:{discriminator}")
+}
+
+const ACCOUNT_FREE_ATTEMPTS: i32 = 5;
+const ACCOUNT_MAX_DELAY_SECONDS: i32 = 900;
+
+pub async fn check_login(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    email: &str,
+    password: String,
+    device_id: Uuid,
+) -> Result<Uuid, AppError> {
+    let client_key = client_key(headers, email);
+    record_rate_limit(state, "login", &client_key, 10, 60).await?;
+    let row = sqlx::query_as::<_, (Uuid, String, bool)>(
+        "SELECT u.id, u.password_hash, EXISTS(SELECT 1 FROM devices d
+             WHERE d.user_id = u.id AND d.id = $2 AND d.revoked_at IS NULL)
+         FROM users u WHERE LOWER(u.email) = $1",
+    )
+    .bind(email)
+    .bind(device_id)
+    .fetch_optional(&state.db)
+    .await?;
+    if !row.as_ref().is_some_and(|row| row.2) {
+        let delayed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM rate_limits
+             WHERE scope = 'login_account' AND client_key_hash = $1 AND attempts >= $2
+               AND NOW() < window_started_at
+                 + make_interval(secs => LEAST(power(2, LEAST(attempts - $2, 20)), $3)))",
+        )
+        .bind(hash_secret(email.as_bytes()))
+        .bind(ACCOUNT_FREE_ATTEMPTS)
+        .bind(ACCOUNT_MAX_DELAY_SECONDS)
+        .fetch_one(&state.db)
+        .await?;
+        if delayed {
+            return Err(AppError::TooManyRequests(
+                "Too many failed sign-ins; wait a little, then retry".into(),
+            ));
+        }
+    }
+    let verified = match row {
+        Some((user_id, hash, _)) => verify_password(state, password, hash)
+            .await?
+            .then_some(user_id),
+        None => {
+            hash_password(state, password).await?;
+            None
+        }
+    };
+    let Some(user_id) = verified else {
+        sqlx::query(
+            "INSERT INTO rate_limits (scope, client_key_hash, window_started_at, attempts, expires_at)
+             VALUES ('login_account', $1, NOW(), 1, NOW() + INTERVAL '1 day')
+             ON CONFLICT (scope, client_key_hash) DO UPDATE SET
+               attempts = rate_limits.attempts + 1, window_started_at = NOW(),
+               expires_at = NOW() + INTERVAL '1 day'",
+        )
+        .bind(hash_secret(email.as_bytes()))
+        .execute(&state.db)
+        .await?;
+        return Err(AppError::Unauthorized("Invalid email or password".into()));
+    };
+    clear_rate_limit(state, "login", &client_key).await;
+    clear_rate_limit(state, "login_account", email).await;
+    Ok(user_id)
 }
 
 pub async fn hash_password(state: &AppState, password: String) -> Result<String, AppError> {

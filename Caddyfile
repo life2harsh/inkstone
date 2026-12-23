@@ -1,8 +1,17 @@
+{
+	servers {
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+	}
+}
+
 {$SITE_ADDRESS} {
 	encode zstd gzip
 
+	@app not path /oauth/*
+	header @app Content-Security-Policy "default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'"
+
 	header {
-		Content-Security-Policy "default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'"
 		Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -15,8 +24,12 @@
 		respond "not found" 404
 	}
 
-	handle /api/* {
-		reverse_proxy server:8080
+	@server path /api/* /mcp /oauth/* /.well-known/oauth-*
+	handle @server {
+		reverse_proxy server:8080 {
+			header_up X-Real-IP {client_ip}
+			header_up -CF-Connecting-IP
+		}
 	}
 
 	handle /health {

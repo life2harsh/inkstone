@@ -85,6 +85,7 @@ async fn write_note(base: &str, workspace_id: Uuid, key: &[u8; 32]) -> Uuid {
     let mut text = CollaborativeTextState::from_legacy(TextReplicaId(7), &document).unwrap();
     let snapshot = SyncedDocumentSnapshot {
         version: SYNCED_DOCUMENT_SNAPSHOT_VERSION,
+        complete: true,
         document: document.clone(),
         text_snapshot: text.snapshot(),
     };

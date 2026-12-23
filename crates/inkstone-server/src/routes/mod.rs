@@ -5,6 +5,8 @@ pub mod docs;
 pub mod health;
 pub mod invitations;
 pub mod notes;
+pub mod oauth;
+pub mod passkeys;
 pub mod projections;
 pub mod recovery;
 pub mod sync;

@@ -5,6 +5,8 @@ pub mod connected;
 pub mod db;
 pub mod email;
 pub mod error;
+pub mod mcp;
+pub mod oauth_client;
 pub mod owner_setup;
 pub mod routes;
 pub mod state;

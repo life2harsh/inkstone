@@ -85,6 +85,16 @@ pub const PREFS: &[Pref] = &[
         swatches: false,
     },
     Pref {
+        key: "finger",
+        label: "A finger on the page",
+        default: "scroll",
+        options: &[
+            ("scroll", "Scrolls once a pen is used"),
+            ("draw", "Also draws"),
+        ],
+        swatches: false,
+    },
+    Pref {
         key: "pdf",
         label: "PDF pages",
         default: "light",
@@ -146,6 +156,24 @@ pub fn set(key: &str, value: &str) -> bool {
     }
     apply_all();
     true
+}
+
+/// Ids used lately under `key`, newest first.
+pub fn recent(key: &str) -> Vec<String> {
+    storage()
+        .and_then(|storage| storage.get_item(key).ok().flatten())
+        .map(|list| list.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub fn remember(key: &str, id: &str) {
+    let mut list = recent(key);
+    list.retain(|other| other != id);
+    list.insert(0, id.to_string());
+    list.truncate(8);
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(key, &list.join("\n"));
+    }
 }
 
 /// Forgets every preference, back to the defaults.

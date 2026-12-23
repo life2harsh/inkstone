@@ -31,7 +31,7 @@ async function liveStats(page) {
 async function openFile(page, path) {
   const file = page.locator(`.file-entry[data-path="${path}"] .file-select-btn`);
   const folder = page.getByRole('button', { name: path.split('/')[0], exact: true });
-  await expect(file.or(folder)).toBeVisible({ timeout: 30_000 });
+  await expect(file.or(folder).first()).toBeVisible({ timeout: 30_000 });
   if (!(await file.isVisible())) await folder.click();
   await file.click();
   await expect(page.locator('.page-surface')).toBeVisible({ timeout: 30_000 });
@@ -55,7 +55,7 @@ async function signIn(page, email, password) {
   await page.goto('/');
   await page.locator('.auth-email').fill(email);
   await page.locator('.auth-password').fill(password);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 }
 
 // Submits an account form, confirming the recovery key when asked.
@@ -90,13 +90,18 @@ test.describe('Live mode and accounts', () => {
     await owner.locator('.owner-password').fill(ownerPassword);
     await owner.locator('.owner-password-confirmation').fill(ownerPassword);
     ownerRecoveryKey = await submitWithRecovery(owner, 'Continue');
+    const choice = owner.locator('.vault-access-choice[data-protection="private"]');
+    await expect(choice).toBeVisible({ timeout: 20_000 });
+    const [card, option] = await Promise.all([owner.locator('.auth-card').boundingBox(), choice.boundingBox()]);
+    expect(option.x + option.width).toBeLessThanOrEqual(card.x + card.width);
+    await choice.click();
     await expect(owner.locator('.explorer-new-btn')).toBeVisible({ timeout: 20_000 });
 
     const path = `Live ${suffix}/Board.md`;
     await owner.locator('.explorer-new-btn').click();
     await owner.locator('.explorer-create-input').fill(path);
     await owner.locator('.explorer-create-input').press('Enter');
-    await expect(owner.locator('.phase-badge')).toHaveText('Live');
+    await expect(owner.locator('.sync-status')).toHaveText('Synced');
 
     const guestEmail = `guest-${suffix}@example.test`;
     await owner.locator('.settings-open-btn').click();
@@ -110,25 +115,25 @@ test.describe('Live mode and accounts', () => {
     await guest.locator('.auth-email').fill(guestEmail);
     const guestPassword = `guest correct horse battery staple ${suffix}`;
     await guest.locator('.auth-password').fill(guestPassword);
+    await guest.locator('.auth-password-confirmation').fill(guestPassword);
     await submitWithRecovery(guest, 'Register and accept');
     // The owner hands the workspace key to the guest's device.
-    await expect(guest.getByText('Awaiting key approval')).toBeVisible({ timeout: 20_000 });
+    await expect(guest.getByText("You're almost in")).toBeVisible({ timeout: 20_000 });
     await owner.locator('.settings-open-btn').click();
     await owner.locator('[data-settings-category="Sharing"]').click();
     await owner.locator('.approve-key-request-btn').click();
     await expect(owner.locator('.approve-key-request-btn')).toHaveCount(0, { timeout: 20_000 });
     await owner.locator('.settings-close-btn').click();
-    await guest.reload();
     await staysUnlocked(guest);
     await openFile(guest, path);
-    await expect(guest.locator('.phase-badge')).toHaveText('Live');
+    await expect(guest.locator('.sync-status')).toHaveText('Synced');
 
     const guestPhone = await (await browser.newContext({ ...devices['Pixel 7'] })).newPage();
     await signIn(guestPhone, guestEmail, guestPassword);
     await staysUnlocked(guestPhone);
     await ensureSidebar(guestPhone);
     await openFile(guestPhone, path);
-    await expect(guestPhone.locator('.phase-badge')).toHaveText('Live');
+    await expect(guestPhone.locator('.sync-status')).toHaveText('Synced');
     await guestPhone.context().close();
 
     // Off by default: nothing direct.
@@ -201,7 +206,7 @@ test.describe('Live mode and accounts', () => {
     await laptop.keyboard.type('Shared page');
     await laptop.locator('.page-tail').click();
     await laptop.keyboard.type('Written on the laptop');
-    await expect(laptop.locator('.sync-status')).toHaveText('Encrypted sync is live', { timeout: 15_000 });
+    await expect(laptop.locator('.sync-status')).toHaveText('Synced', { timeout: 15_000 });
 
     await signIn(phone, ownerEmail, ownerPassword);
     await staysUnlocked(phone);
@@ -217,8 +222,8 @@ test.describe('Live mode and accounts', () => {
     await phone.keyboard.press('Enter');
     await phone.keyboard.type('Then the phone');
     await expect(laptop.locator('.page-surface')).toContainText('Then the phone', { timeout: 15_000 });
-    await expect(laptop.locator('.sync-status')).toHaveText('Encrypted sync is live');
-    await expect(phone.locator('.sync-status')).toHaveText('Encrypted sync is live');
+    await expect(laptop.locator('.sync-status')).toHaveText('Synced');
+    await expect(phone.locator('.sync-status')).toHaveText('Synced');
     await phone.context().close();
     await laptop.context().close();
   });
@@ -240,7 +245,7 @@ test.describe('Live mode and accounts', () => {
     await laptop.keyboard.type('Review');
     await laptop.locator('.page-tail').click();
     await laptop.keyboard.type('The launch plan needs a second look');
-    await expect(laptop.locator('.sync-status')).toHaveText('Encrypted sync is live', { timeout: 15_000 });
+    await expect(laptop.locator('.sync-status')).toHaveText('Synced', { timeout: 15_000 });
 
     await signIn(phone, ownerEmail, ownerPassword);
     await staysUnlocked(phone);
@@ -276,8 +281,8 @@ test.describe('Live mode and accounts', () => {
     await phone.getByRole('button', { name: 'Close' }).tap();
     await expect(phonePin).toHaveCount(0);
     await expect(phone.locator('.page-surface')).toContainText('The launch plan needs a second look');
-    await expect(laptop.locator('.sync-status')).toHaveText('Encrypted sync is live');
-    await expect(phone.locator('.sync-status')).toHaveText('Encrypted sync is live');
+    await expect(laptop.locator('.sync-status')).toHaveText('Synced');
+    await expect(phone.locator('.sync-status')).toHaveText('Synced');
     await phone.context().close();
     await laptop.context().close();
   });
@@ -315,7 +320,7 @@ test.describe('Live mode and accounts', () => {
     }, await webModule(page));
     await expect.poll(() => blockText(laptop), { timeout: 10_000 }).toMatch(/first line.*second line.*third line.*- one\n- two/s);
     await laptop.keyboard.press('Escape');
-    await expect(laptop.locator('.sync-status')).toHaveText('Encrypted sync is live', { timeout: 15_000 });
+    await expect(laptop.locator('.sync-status')).toHaveText('Synced', { timeout: 15_000 });
 
     await signIn(phone, ownerEmail, ownerPassword);
     await staysUnlocked(phone);
@@ -338,9 +343,9 @@ test.describe('Live mode and accounts', () => {
       await touch('touchStart', [[sx, sy]]);
       for (let step = 1; step <= 20; step += 1) await touch('touchMove', [[sx + step * 8, sy + (step % 2) * 10]]);
       await touch('touchEnd', []);
-      await laptop.mouse.move(laptopBox.x + 80, laptopBox.y + 200 + round * 12);
+      await laptop.mouse.move(laptopBox.x + 80, laptopBox.y + 260 + round * 12);
       await laptop.mouse.down();
-      for (let step = 1; step <= 16; step += 1) await laptop.mouse.move(laptopBox.x + 80 + step * 12, laptopBox.y + 200 + round * 12 + (step % 2) * 12);
+      for (let step = 1; step <= 16; step += 1) await laptop.mouse.move(laptopBox.x + 80 + step * 12, laptopBox.y + 260 + round * 12 + (step % 2) * 12);
       await laptop.mouse.up();
     }
     const count = async page => page.evaluate(async url => {
@@ -349,9 +354,9 @@ test.describe('Live mode and accounts', () => {
     }, await webModule(page));
     await expect.poll(async () => [await count(laptop), await count(phone)], { timeout: 20_000 }).toEqual([12, 12]);
     await laptop.locator('.page-surface').evaluate(surface => { surface.dataset.kept = '1'; });
-    await laptop.mouse.move(laptopBox.x + 80, laptopBox.y + 284);
+    await laptop.mouse.move(laptopBox.x + 80, laptopBox.y + 344);
     await laptop.mouse.down();
-    for (let step = 1; step <= 16; step += 1) await laptop.mouse.move(laptopBox.x + 80 + step * 12, laptopBox.y + 284 + (step % 2) * 12);
+    for (let step = 1; step <= 16; step += 1) await laptop.mouse.move(laptopBox.x + 80 + step * 12, laptopBox.y + 344 + (step % 2) * 12);
     await laptop.mouse.up();
     await expect.poll(async () => [await count(laptop), await count(phone)], { timeout: 20_000 }).toEqual([13, 13]);
     await laptop.waitForTimeout(1500);
@@ -423,7 +428,7 @@ test.describe('Live mode and accounts', () => {
     await owner.locator('.explorer-create-input').press('Enter');
     await expect(owner.locator('.document-title-input')).toBeFocused({ timeout: 15_000 });
     await owner.keyboard.type('Attention is all you need');
-    await expect(owner.locator('.sync-status')).toHaveText('Encrypted sync is live', { timeout: 15_000 });
+    await expect(owner.locator('.sync-status')).toHaveText('Synced', { timeout: 15_000 });
 
     // The viewer needs no account, reads everything, and can change nothing.
     const viewer = await (await browser.newContext()).newPage();
@@ -507,7 +512,7 @@ test.describe('Live mode and accounts', () => {
       await laptop.locator('.explorer-new-btn').click();
       await laptop.locator('.explorer-create-input').fill(path);
       await laptop.locator('.explorer-create-input').press('Enter');
-      await expect(laptop.locator('.sync-status')).toHaveText('Encrypted sync is live', { timeout: 15_000 });
+      await expect(laptop.locator('.sync-status')).toHaveText('Synced', { timeout: 15_000 });
     }
     await laptop.locator('.page-tail').click();
     await laptop.keyboard.type('Before the sketch');

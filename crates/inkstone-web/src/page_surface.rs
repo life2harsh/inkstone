@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use inkstone_client::page_ink::{self, PlacedGroup, RecentGroup, Rect, SourceSpan};
 use inkstone_client::text_sync::TextClientState;
-use inkstone_core::document::InkstoneDocument;
+use inkstone_core::document::{InkstoneDocument, Mark};
 use inkstone_core::{
     AnchorTarget, BlockContent, BlockId, DocId, INK_UPDATE_PAYLOAD_VERSION, InkAnchor, InkGroupId,
     PageInkLayer, PageInkUpdate, TextAssociation, TextTarget,
@@ -92,6 +92,14 @@ fn ensure_canvas() -> Result<web_sys::HtmlCanvasElement, JsValue> {
 
 fn block_selector(block_id: BlockId) -> String {
     format!("[data-page-block-id=\"{}\"]", block_id)
+}
+
+#[derive(Clone, Copy)]
+pub struct TextLine {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 fn top_left(element: &web_sys::Element, origin: (f64, f64)) -> (f32, f32) {
@@ -512,7 +520,7 @@ impl PageSurface {
         }
 
         let origin = (page.left(), page.top());
-        let visible = document
+        let pane = document
             .query_selector(".main-content")
             .ok()
             .flatten()
@@ -524,18 +532,18 @@ impl PageSurface {
                 )
             })
             .filter(|(left, right)| right > left)
-            .map_or((0.0, page_width), |(left, right)| {
-                (left.min(0.0), right.max(page_width))
-            });
+            .unwrap_or((0.0, page_width));
+        let visible = (pane.0.min(0.0), pane.1.max(page_width));
+        let narrow = pane.1 - pane.0 < REFERENCE_PAGE_WIDTH;
         let mut frames = HashMap::new();
         for (group, anchor) in anchors {
             let is_text = matches!(anchor.target, AnchorTarget::Text { .. });
             let bounds = self.bounds.get(group).copied();
             let scale = if is_text {
-                let room = page_width / zoom;
+                let room = (visible.1 - visible.0) / zoom;
                 zoom * bounds
                     .map(|bounds| bounds.max_x - bounds.min_x)
-                    .filter(|width| *width > room && room > 0.0)
+                    .filter(|width| narrow && *width > room && room > 0.0)
                     .map_or(1.0, |width| (room / width).max(self.page_scale / zoom))
             } else {
                 self.page_scale
@@ -550,13 +558,11 @@ impl PageSurface {
             };
             let mut x = base.0 + anchor.dx * scale;
             let y = base.1 + anchor.dy * scale;
-            if let (true, Some(bounds)) = (is_text && page_width > 0.0, bounds) {
-                if x + bounds.max_x * scale > visible.1 {
-                    x -= x + bounds.max_x * scale - page_width;
-                }
-                if x + bounds.min_x * scale < visible.0 {
-                    x = -bounds.min_x * scale;
-                }
+            let out_of_reach = narrow || x < visible.0 || x > visible.1;
+            if let (true, Some(bounds)) = (is_text && page_width > 0.0 && out_of_reach, bounds) {
+                x = x
+                    .min(visible.1 - bounds.max_x * scale)
+                    .max(visible.0 - bounds.min_x * scale);
             }
             frames.insert(*group, (x, y, scale));
         }
@@ -599,6 +605,59 @@ impl PageSurface {
         }
 
         self.update_view();
+    }
+
+    pub fn mark_lines(
+        &self,
+        doc: &InkstoneDocument,
+        text: &TextClientState,
+        editing: Option<BlockId>,
+        mark: &Mark,
+    ) -> Option<(String, Vec<TextLine>)> {
+        let TextTarget::Markdown(block_id) = mark.start.target else {
+            return None;
+        };
+        let start = text.resolve_position_optimistic(&mark.start).ok()?;
+        let end = text.resolve_position_optimistic(&mark.end).ok()?;
+        let source = markdown_text(doc, block_id)?;
+        if start >= end || editing == Some(block_id) {
+            return None;
+        }
+        let document = dom_document()?;
+        let surface = document.query_selector(".page-surface").ok()??;
+        let page = surface.get_bounding_client_rect();
+        let block = surface.query_selector(&block_selector(block_id)).ok()??;
+        let elements = sourcepos_elements(&block);
+        let (first, from) = rendered_position(&elements, source, start)?;
+        let (last, to) = rendered_position(&elements, source, end - 1)?;
+        let (from_node, from_at, _) = text_position(&first, from)?;
+        let (to_node, to_at, length) = text_position(&last, to)?;
+        let range = document.create_range().ok()?;
+        range.set_start(&from_node, from_at).ok()?;
+        range.set_end(&to_node, (to_at + 1).min(length)).ok()?;
+        let rects = range.get_client_rects()?;
+        let mut lines: Vec<TextLine> = Vec::new();
+        for rect in (0..rects.length()).filter_map(|index| rects.get(index)) {
+            if rect.width() < 1.0 {
+                continue;
+            }
+            let (x, y) = (rect.left() - page.left(), rect.top() - page.top());
+            let (w, h) = (rect.width(), rect.height());
+            match lines
+                .last_mut()
+                .filter(|line| (line.y + line.h / 2.0 - y - h / 2.0).abs() < line.h.min(h) / 2.0)
+            {
+                Some(line) => {
+                    let (right, bottom) =
+                        ((line.x + line.w).max(x + w), (line.y + line.h).max(y + h));
+                    (line.x, line.y) = (line.x.min(x), line.y.min(y));
+                    (line.w, line.h) = (right - line.x, bottom - line.y);
+                }
+                None => lines.push(TextLine { x, y, w, h }),
+            }
+        }
+        let quote = String::from(range.to_string());
+        (!lines.is_empty()).then_some((quote, lines))
     }
 
     pub fn comment_points(
@@ -1019,7 +1078,8 @@ impl PageSurface {
         text: &mut TextClientState,
         editing: Option<BlockId>,
     ) {
-        let (Some(&(x, y, _)), Some(bounds)) = (self.frames.get(&group), self.bounds.get(&group))
+        let (Some(&(x, y, scale)), Some(bounds)) =
+            (self.frames.get(&group), self.bounds.get(&group))
         else {
             return;
         };
@@ -1031,8 +1091,8 @@ impl PageSurface {
         let page = surface.get_bounding_client_rect();
         let origin = (page.left(), page.top());
         let client = (
-            origin.0 + f64::from(x + (bounds.min_x + bounds.max_x) / 2.0),
-            origin.1 + f64::from(y + (bounds.min_y + bounds.max_y) / 2.0),
+            origin.0 + f64::from(x + (bounds.min_x + bounds.max_x) / 2.0 * scale),
+            origin.1 + f64::from(y + (bounds.min_y + bounds.max_y) / 2.0 * scale),
         );
         let Some((target, at)) = word_anchor_at(&surface, origin, client, doc, text, editing)
         else {
@@ -1041,8 +1101,8 @@ impl PageSurface {
         self.block_offsets.remove(&group);
         *anchor = InkAnchor {
             target,
-            dx: x - at.0,
-            dy: y - at.1,
+            dx: (x - at.0) / scale,
+            dy: (y - at.1) / scale,
         };
     }
 }
@@ -1164,6 +1224,22 @@ fn char_origin(element: &web_sys::Element, index: usize, origin: (f64, f64)) -> 
     ))
 }
 
+fn rendered_position(
+    elements: &[(web_sys::Element, SourceSpan)],
+    source: &str,
+    offset: u32,
+) -> Option<(web_sys::Element, usize)> {
+    let (element, (start, end)) = elements
+        .iter()
+        .map(|(element, span)| (element, span_offsets(source, *span)))
+        .filter(|(_, (start, end))| *start <= offset && offset <= *end)
+        .min_by_key(|(_, (start, end))| (end - start, std::cmp::Reverse(*start)))?;
+    let slice = utf16_slice(source, start, end);
+    let rendered = rendered_units(element);
+    let index = page_ink::source_to_rendered_index(&slice, &rendered, (offset - start) as usize);
+    Some((element.clone(), index))
+}
+
 fn text_origin(
     block: &web_sys::Element,
     source: &str,
@@ -1171,20 +1247,10 @@ fn text_origin(
     origin: (f64, f64),
 ) -> Option<(f32, f32)> {
     let elements = sourcepos_elements(block);
-    let containing = elements
-        .iter()
-        .map(|(element, span)| (element, span_offsets(source, *span)))
-        .filter(|(_, (start, end))| *start <= offset && offset <= *end)
-        .min_by_key(|(_, (start, end))| (end - start, std::cmp::Reverse(*start)));
-    if let Some((element, (start, end))) = containing {
-        let slice = utf16_slice(source, start, end);
-        let rendered = rendered_units(element);
-        let index =
-            page_ink::source_to_rendered_index(&slice, &rendered, (offset - start) as usize);
-        if let Some(at) = char_origin(element, index, origin) {
-            return Some(at);
-        }
-        return Some(top_left(element, origin));
+    if let Some((element, index)) = rendered_position(&elements, source, offset) {
+        return Some(
+            char_origin(&element, index, origin).unwrap_or_else(|| top_left(&element, origin)),
+        );
     }
     let line = page_ink::line_of_utf16_offset(source, offset);
     let spans = elements.iter().map(|(_, span)| *span).collect::<Vec<_>>();

@@ -1019,14 +1019,13 @@ test('keyboard journey reaches search, files, inspector tabs, and restored contr
   await createNote(page, 'Keyboard/Beta.md', 'Keyboard Beta', '# Secondary note');
 
   if (testInfo.project.name === 'chromium-mobile') {
-    await ensureWorkspaceOpen(page);
-    await page.locator('.search-input').click();
+    await page.getByRole('button', { name: 'Search and commands' }).click();
   } else {
     await page.keyboard.press('Control+K');
   }
-  await expect(page.locator('.search-input')).toBeFocused();
+  await expect(page.locator('.palette-input')).toBeFocused();
   await page.keyboard.type('Keyboard search target');
-  await expect(page.locator('.search-result-item[data-path="Keyboard/Alpha.md"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('.palette-row[aria-selected="true"]')).toHaveAttribute('data-command', 'open:Keyboard/Alpha.md');
   await page.keyboard.press('Enter');
   await expect(page.locator('.breadcrumb')).toHaveText('Keyboard/Alpha.md');
 
@@ -1129,15 +1128,17 @@ test('workspace fits the configured viewport', async ({ page }, testInfo) => {
   await expect(page.locator('.inspector')).not.toHaveClass(/open/);
 
   await page.setViewportSize({ width: 900, height: 800 });
-  await page.getByRole('button', { name: 'Search pages' }).click();
-  await expect(page.locator('.search-input')).toBeFocused();
-  await expect(page.locator('.sidebar')).toBeVisible();
-  await expect(page.locator('.drawer-backdrop')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Search and commands' }).click();
+  await expect(page.locator('.palette-input')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.palette')).toHaveCount(0);
 
   await page.setViewportSize({ width: 420, height: 800 });
   await page.keyboard.press('Control+K');
-  await expect(page.locator('.app-container')).toHaveClass(/sidebar-open/);
-  await expect(page.locator('.search-input')).toBeFocused();
+  await page.keyboard.type('zzqx');
+  await expect(page.locator('.palette-row')).toHaveText('Create note named “zzqx”');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.breadcrumb')).toHaveText('zzqx.md');
 });
 
 test('workspace remains usable across the release viewport matrix', async ({ page }) => {
@@ -1282,9 +1283,8 @@ test('ink drawn across a wide page still fits on a phone', async ({ page }, test
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(async () => {
-    const narrow = await page.locator('.page-surface').boundingBox();
     const span = await inkSpan(page);
-    return narrow !== null && span !== null && span.left >= narrow.x - 8 && span.right <= narrow.x + narrow.width + 8;
+    return span !== null && span.left >= 0 && span.right - span.left > 300 && span.right < 390;
   }).toBe(true);
 });
 
@@ -1303,6 +1303,62 @@ test('ink written in the margin beside a line stays in the margin', async ({ pag
   expect(span.right).toBeLessThan(surface.x - 20);
   expect(span.left).toBeGreaterThan(surface.x - 135);
 });
+
+for (const zoomSteps of [0, 3]) {
+  test(`ink stays where it was drawn beside, past and across the text at ${zoomSteps ? 'a zoomed' : 'normal'} size`, async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== 'chromium-desktop', 'needs room beside the column');
+    if (!zoomSteps) await page.setViewportSize({ width: 1900, height: 900 });
+    await createNote(page, 'Still.md', 'Still ink', 'First line of text here.\n\nSecond line of text here.\n\nThird line of text here.');
+    if (zoomSteps) {
+      await page.locator('.view-btn').click();
+      for (let step = 0; step < zoomSteps; step += 1) await page.getByRole('button', { name: 'Zoom in' }).click();
+      await page.keyboard.press('Escape');
+    }
+    await chooseInkTool(page);
+    const surface = await page.locator('.page-surface').boundingBox();
+    const pane = await page.locator('.main-content').boundingBox();
+    const text = page.locator('.page-rendered p', { hasText: 'First line' });
+    const line = await text.boundingBox();
+    const middle = line.y + line.height / 2;
+    const edge = pane.x + pane.width;
+    const strokes = zoomSteps
+      ? [[[line.x + 60, middle], [line.x + 220, middle + 60]]]
+      : [
+        [[surface.x + surface.width + 60, middle], [edge - 120, middle + 40]],
+        [[edge - 200, middle + 60], [edge + 60, middle + 60]],
+        [[pane.x + 60, middle + 160], [edge - 40, middle + 190]]
+      ];
+    let count = 0;
+    const drawn = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+    for (const [from, to] of strokes) {
+      await page.mouse.move(...from);
+      await page.mouse.down();
+      await page.mouse.move(...to, { steps: 12 });
+      await page.mouse.up();
+      drawn.left = Math.min(drawn.left, from[0], to[0]);
+      drawn.right = Math.min(edge, Math.max(drawn.right, from[0], to[0]));
+      drawn.top = Math.min(drawn.top, from[1], to[1]);
+      drawn.bottom = Math.max(drawn.bottom, from[1], to[1]);
+      count += 1;
+      await expect.poll(async () => strokeCount(await pageInk(page))).toBe(count);
+      await page.waitForTimeout(500);
+      const settled = await inkBox(page);
+      for (const side of ['left', 'right', 'top', 'bottom']) expect(Math.abs(settled[side] - drawn[side]), `stroke ${count} ${side}`).toBeLessThan(5);
+    }
+    const besideText = async () => {
+      const [ink, at] = [await inkBox(page), await text.boundingBox()];
+      return ink && at ? [ink.left - at.x, ink.right - at.x, ink.top - at.y, ink.bottom - at.y] : [Infinity, Infinity, Infinity, Infinity];
+    };
+    const before = await besideText();
+    await saved(page);
+    await page.reload();
+    await openNote(page, 'Still.md', 'Still ink');
+    await expect.poll(async () => {
+      const after = await besideText();
+      return Math.max(...after.map((offset, side) => Math.abs(offset - before[side])));
+    }).toBeLessThan(5);
+  });
+}
 
 test('writing far below the text keeps the page where it is scrolled', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'chromium-desktop', 'one viewport is enough');

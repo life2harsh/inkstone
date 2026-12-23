@@ -43,6 +43,10 @@ pub fn account_vault_aad(user_id: Uuid, kind: &str) -> Vec<u8> {
     format!("inkstone:v1:account-vault:{user_id}:{kind}").into_bytes()
 }
 
+pub fn passkey_vault_aad(user_id: Uuid, credential_id: &str) -> Vec<u8> {
+    format!("inkstone:v1:passkey-vault:{user_id}:{credential_id}").into_bytes()
+}
+
 pub fn device_private_key_aad(user_id: Uuid, device_id: Uuid) -> Vec<u8> {
     format!("inkstone:v1:device-private-key:{user_id}:{device_id}").into_bytes()
 }
@@ -175,6 +179,14 @@ mod tests {
             snapshot_aad(workspace, doc, 9)
         );
         assert_ne!(path_aad(workspace, doc), title_aad(workspace, doc));
+        assert_ne!(
+            passkey_vault_aad(workspace, "one"),
+            passkey_vault_aad(workspace, "two")
+        );
+        assert_ne!(
+            passkey_vault_aad(workspace, "one"),
+            passkey_vault_aad(doc, "one")
+        );
         assert_ne!(
             server_workspace_key_aad(workspace),
             local_file_aad(workspace)

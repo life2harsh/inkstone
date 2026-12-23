@@ -2,9 +2,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use inkstone_core::crypto;
 use inkstone_core::markdown::materialize_document_markdown;
+use inkstone_core::protocol::ServerWsMessage;
 use inkstone_core::{
     BlockContent, BlockId, DocId, DocumentBlock, DocumentOp, DocumentUpdate, UpdateId,
 };
@@ -17,7 +19,7 @@ use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
-const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct TokenResponse {
@@ -64,7 +66,7 @@ struct NoteBody {
     updated_at: DateTime<Utc>,
 }
 
-type VaultDoc = (Uuid, String, DateTime<Utc>);
+pub(crate) type VaultDoc = (Uuid, String, DateTime<Utc>);
 
 async fn issue_token(
     State(state): State<AppState>,
@@ -140,13 +142,10 @@ fn split_title(markdown: &str) -> (Option<String>, String) {
     }
 }
 
-async fn token_owner(state: &AppState, headers: &HeaderMap) -> AppResult<(Uuid, Uuid, Uuid)> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| token.starts_with("ink_"))
-        .ok_or_else(|| AppError::Unauthorized("Vault token required".into()))?;
+pub(crate) async fn token_owner(state: &AppState, token: &str) -> AppResult<(Uuid, Uuid, Uuid)> {
+    if !token.starts_with("ink_") {
+        return Err(AppError::Unauthorized("Vault token required".into()));
+    }
     sqlx::query_as(
         "SELECT workspace_id, user_id, device_id FROM vault_tokens WHERE token_hash = $1",
     )
@@ -156,7 +155,11 @@ async fn token_owner(state: &AppState, headers: &HeaderMap) -> AppResult<(Uuid, 
     .ok_or_else(|| AppError::Unauthorized("Unknown vault token".into()))
 }
 
-async fn vault_docs(
+fn bearer(headers: &HeaderMap) -> &str {
+    crate::auth::bearer_token(headers).unwrap_or_default()
+}
+
+pub(crate) async fn vault_docs(
     state: &AppState,
     key: &[u8; 32],
     workspace_id: Uuid,
@@ -183,14 +186,14 @@ async fn readable_vault(
     state: &AppState,
     headers: &HeaderMap,
 ) -> AppResult<([u8; 32], Uuid, Vec<VaultDoc>)> {
-    let (workspace_id, user_id, _) = token_owner(state, headers).await?;
+    let (workspace_id, user_id, _) = token_owner(state, bearer(headers)).await?;
     db::verify_workspace_access(&state.db, workspace_id, user_id).await?;
     let key = workspace_key(state, workspace_id).await?;
     let docs = vault_docs(state, &key, workspace_id).await?;
     Ok((key, workspace_id, docs))
 }
 
-fn note_title(title: &str, path: &str) -> String {
+pub(crate) fn note_title(title: &str, path: &str) -> String {
     if title.is_empty() {
         let name = path.rsplit('/').next().unwrap_or(path);
         name.strip_suffix(".md").unwrap_or(name).to_string()
@@ -199,7 +202,7 @@ fn note_title(title: &str, path: &str) -> String {
     }
 }
 
-fn snippet(markdown: &str, at: usize) -> String {
+pub(crate) fn snippet(markdown: &str, at: usize) -> String {
     markdown
         .chars()
         .skip(at.saturating_sub(80))
@@ -271,12 +274,38 @@ async fn create_note(
     headers: HeaderMap,
     Json(req): Json<NoteRequest>,
 ) -> AppResult<Json<NoteResponse>> {
-    let (workspace_id, user_id, device) = token_owner(&state, &headers).await?;
+    let (workspace_id, user_id, device) = token_owner(&state, bearer(&headers)).await?;
     db::verify_workspace_write(&state.db, workspace_id, user_id).await?;
-    if req.markdown.len() > MAX_NOTE_BYTES {
+    let key = workspace_key(&state, workspace_id).await?;
+    let (doc_id, path) = new_note(&state, &key, workspace_id, user_id, device, req).await?;
+    Ok(Json(NoteResponse { doc_id, path }))
+}
+
+pub(crate) fn clean_folder(folder: &str) -> String {
+    folder
+        .split('/')
+        .filter(|part| !part.trim().is_empty())
+        .map(clean)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn check_size(text: &str) -> AppResult<()> {
+    if text.len() > MAX_NOTE_BYTES {
         return Err(AppError::BadRequest("Note is too large".into()));
     }
-    let key = workspace_key(&state, workspace_id).await?;
+    Ok(())
+}
+
+pub(crate) async fn new_note(
+    state: &AppState,
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    user_id: Uuid,
+    device: Uuid,
+    req: NoteRequest,
+) -> AppResult<(Uuid, String)> {
+    check_size(&req.markdown)?;
     let fail = |error: String| AppError::Internal(error);
     let (heading, body) = split_title(&req.markdown);
     let title = req
@@ -286,7 +315,7 @@ async fn create_note(
     let folder = req
         .folder
         .as_deref()
-        .map(|folder| folder.split('/').map(clean).collect::<Vec<_>>().join("/"))
+        .map(clean_folder)
         .filter(|folder| !folder.is_empty());
 
     let taken: std::collections::HashSet<String> = vault_docs(&state, &key, workspace_id)
@@ -346,25 +375,51 @@ async fn create_note(
             applied_at_ms: chrono::Utc::now().timestamp_millis(),
             op,
         };
-        let plain = serde_json::to_vec(&update).map_err(|e| fail(e.to_string()))?;
-        let (nonce, sealed) = crypto::seal(
-            &key,
-            &plain,
-            &crypto::update_aad(workspace_id, doc_id, update.update_id.0),
-        )
-        .map_err(fail)?;
-        db::insert_doc_update_idempotent(
-            &state.db,
-            doc_id,
-            device,
-            update.update_id.0,
-            sealed,
-            nonce.to_vec(),
-            1,
-        )
-        .await?;
+        push_update(state, key, workspace_id, device, &update).await?;
     }
-    Ok(Json(NoteResponse { doc_id, path }))
+    Ok((doc_id, path))
+}
+
+pub(crate) async fn push_update(
+    state: &AppState,
+    key: &[u8; 32],
+    workspace_id: Uuid,
+    device: Uuid,
+    update: &DocumentUpdate,
+) -> AppResult<()> {
+    let doc_id = update.doc_id.0;
+    let (nonce, sealed) = crypto::seal(
+        key,
+        &serde_json::to_vec(update)?,
+        &crypto::update_aad(workspace_id, doc_id, update.update_id.0),
+    )
+    .map_err(AppError::Internal)?;
+    let stored = db::insert_doc_update_idempotent(
+        &state.db,
+        doc_id,
+        device,
+        update.update_id.0,
+        sealed,
+        nonce.to_vec(),
+        1,
+    )
+    .await?;
+    if let Some(room) = state.doc_rooms.read().await.get(&doc_id).cloned() {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let _ = room.send(
+            ServerWsMessage::EncryptedUpdate {
+                doc_id,
+                sender_device_id: stored.sender_device_id,
+                update_id: update.update_id,
+                seq: stored.seq,
+                encrypted_update_b64: encode(&stored.encrypted_update),
+                nonce_b64: encode(&stored.nonce),
+                aad_version: stored.aad_version,
+            }
+            .into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn router() -> Router<AppState> {

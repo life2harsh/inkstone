@@ -767,6 +767,20 @@ impl Driver {
         } else if inner.ink_panel_open {
             wrap.append_child(&self.render_ink_panel(document, inner, &rgb))
                 .unwrap();
+        } else if inner.ink_mode && page_touch::pen_seen() {
+            let chip = element(document, "button", "ink-finger-chip");
+            let draws = crate::prefs::get("finger") == "draw";
+            chip.set_attribute("data-page-ink", "finger").unwrap();
+            chip.set_attribute("aria-pressed", if draws { "true" } else { "false" })
+                .unwrap();
+            chip.set_attribute("aria-label", "Draw with finger")
+                .unwrap();
+            chip.set_text_content(Some(if draws {
+                "Finger draws"
+            } else {
+                "Finger scrolls"
+            }));
+            wrap.append_child(&chip).unwrap();
         } else if inner.ink_mode && page_touch::needs_scroll_hint() {
             let hint = element(document, "div", "ink-scroll-hint");
             hint.set_text_content(Some("Two fingers to scroll"));
@@ -1113,7 +1127,7 @@ impl Driver {
         blur_page_source();
         let left = self.0.borrow().editing_block.filter(|id| *id != block_id);
         if let Some(left) = left {
-            self.normalize_block(left);
+            self.leave_block(left);
         }
         {
             let mut inner = self.0.borrow_mut();
@@ -1128,7 +1142,7 @@ impl Driver {
         if let Some(left) = left {
             // A focused source control makes render reconcile in place.
             blur_page_source();
-            self.normalize_block(left);
+            self.leave_block(left);
             self.render();
         }
         left.is_some()
@@ -1346,13 +1360,21 @@ impl Driver {
         self.stop_editing()
     }
 
-    fn page_ink_action(&self, action: &web_sys::Element) {
+    pub(crate) fn page_ink_action(&self, action: &web_sys::Element) {
         let kind = action.get_attribute("data-page-ink").unwrap_or_default();
         match kind.as_str() {
             "type" => {
                 let mut inner = self.0.borrow_mut();
                 inner.ink_mode = false;
                 inner.ink_panel_open = false;
+            }
+            "finger" => {
+                let next = if crate::prefs::get("finger") == "draw" {
+                    "scroll"
+                } else {
+                    "draw"
+                };
+                crate::prefs::set("finger", next);
             }
             "tool" => {
                 let tool = action
@@ -1497,10 +1519,14 @@ impl Driver {
 
     fn page_pointer_down(&self, event: &web_sys::PointerEvent) {
         let pointer_type = event.pointer_type();
-        if pointer_type == "pen" {
-            page_touch::note_pen();
+        if pointer_type == "pen" && page_touch::note_pen() {
+            let this = self.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                crate::page_export::sleep(800).await;
+                this.render();
+            });
         }
-        let (ink_mode, tool) = {
+        let (ink_mode, mut tool) = {
             let inner = self.0.borrow();
             (inner.ink_mode, inner.ink_tool.clone())
         };
@@ -1534,8 +1560,7 @@ impl Driver {
                 f64::from(event.client_x()),
                 f64::from(event.client_y()),
             );
-            let finger_draws = (!tool_draws(&tool) || !page_touch::pen_seen()) && tool != "comment";
-            if count > 1 || !finger_draws {
+            if count > 1 || !page_touch::finger_draws(&tool) {
                 self.cancel_page_gesture();
                 if !page_touch::panning() {
                     page_touch::start_pan();
@@ -1544,7 +1569,10 @@ impl Driver {
                 return;
             }
         }
-        if tool == "comment" {
+        let erasing = page_touch::pen_erasing(event);
+        if erasing {
+            tool = "eraser".into();
+        } else if tool == "comment" {
             return;
         }
         self.ensure_page_text_targets();
@@ -1562,6 +1590,9 @@ impl Driver {
             if !page.contains_client_point(f64::from(event.client_x()), f64::from(event.client_y()))
             {
                 return;
+            }
+            if erasing {
+                page.configure(&tool, inner.ink_brush_width, inner.ink_brush_color);
             }
             page.begin(
                 event,
@@ -1706,6 +1737,11 @@ impl Driver {
             if !page.end(event, cancelled) {
                 return;
             }
+            page.configure(
+                &inner.ink_tool,
+                inner.ink_brush_width,
+                inner.ink_brush_color,
+            );
             let doc = Driver::effective_document(inner);
             let editing = inner.editing_block;
             (

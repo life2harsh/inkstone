@@ -430,20 +430,10 @@ impl Driver {
             self.set_public_link(true).await;
         }
         if access != VaultAccess::Private {
-            self.open_sharing();
+            crate::settings::open(true);
         } else {
             self.render();
         }
-    }
-
-    fn open_sharing(&self) {
-        let mut inner = self.0.borrow_mut();
-        inner.settings_open = true;
-        inner.settings_category = "Sharing".into();
-        inner.pending_focus_key = Some("settings-content".into());
-        drop(inner);
-        self.render();
-        self.refresh_settings_data();
     }
 
     /// Handles a click on anything carrying `data-vault-action`. Returns
@@ -479,16 +469,8 @@ impl Driver {
                 }
             }
             "new" => self.open_new_vault(),
-            "share" => self.open_sharing(),
-            "settings" => {
-                let mut inner = self.0.borrow_mut();
-                inner.settings_open = true;
-                inner.settings_category = "General".into();
-                inner.pending_focus_key = Some("settings-content".into());
-                drop(inner);
-                self.render();
-                self.refresh_settings_data();
-            }
+            "share" => crate::settings::open(true),
+            "settings" => crate::settings::open(false),
             "close-new" => {
                 self.close_new_vault();
             }

@@ -208,7 +208,7 @@ pub(crate) fn sync(
             && exists(&path)
         {
             set_timeout(
-                move || driver().select_entry(&path),
+                move || driver().open_entry(&path),
                 std::time::Duration::ZERO,
             );
         }

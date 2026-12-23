@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::connected::MasterKey;
+use crate::oauth_client::ClientCache;
 use crate::sync::OutboundMessage;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,7 @@ pub struct AppState {
     pub argon2_semaphore: Arc<Semaphore>,
     pub session_revocations: broadcast::Sender<Vec<u8>>,
     pub master_key: Option<MasterKey>,
+    pub oauth_clients: ClientCache,
 }
 
 pub type DocRoomRegistry =
@@ -32,6 +34,7 @@ impl AppState {
             argon2_semaphore: Arc::new(Semaphore::new(4)),
             session_revocations,
             master_key: None,
+            oauth_clients: ClientCache::default(),
         }
     }
 

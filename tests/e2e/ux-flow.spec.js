@@ -82,7 +82,7 @@ test('walk the first-run flow and capture every step', async ({ browser }, testI
   await guest.locator('.auth-password').fill(password);
   if (await guest.locator('.auth-password-confirmation').count()) await guest.locator('.auth-password-confirmation').fill(password);
   await submitWithRecovery(guest, 'Register and accept', 'mobile-07-guest-recovery');
-  await expect(guest.getByText('Awaiting key approval')).toBeVisible({ timeout: 20_000 });
+  await expect(guest.getByText("You're almost in")).toBeVisible({ timeout: 20_000 });
   await shot(guest, 'mobile-08-awaiting-approval');
 
   await owner.locator('.settings-open-btn').click();
@@ -92,7 +92,6 @@ test('walk the first-run flow and capture every step', async ({ browser }, testI
   await owner.locator('.approve-key-request-btn').click();
   await expect(owner.locator('.approve-key-request-btn')).toHaveCount(0, { timeout: 20_000 });
   await owner.locator('.settings-close-btn').click();
-  await guest.reload();
   await expect(guest.locator('.explorer-new-btn')).toBeAttached({ timeout: 30_000 });
   await shot(guest, 'mobile-10-guest-home');
   await sidebar(guest);

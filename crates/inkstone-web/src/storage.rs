@@ -25,6 +25,8 @@ pub struct LocalDocumentRecord {
     pub text_projection: Option<InkstoneDocument>,
     #[serde(default)]
     pub edited_at_ms: i64,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 const fn legacy_record_version() -> u32 {
@@ -41,6 +43,7 @@ pub fn new_record(doc_id: DocId) -> LocalDocumentRecord {
         text_snapshot: None,
         text_projection: None,
         edited_at_ms: 0,
+        complete: true,
     }
 }
 
@@ -114,6 +117,7 @@ pub fn deserialize_record(json: &str) -> Result<LocalDocumentRecord, serde_json:
     if record.version < LOCAL_DOCUMENT_RECORD_VERSION {
         record.version = LOCAL_DOCUMENT_RECORD_VERSION;
     }
+    record.complete |= record.confirmed_seq == 0;
     Ok(record)
 }
 
@@ -315,6 +319,21 @@ mod tests {
     }
 
     #[test]
+    fn synced_records_from_before_the_complete_flag_ask_for_a_rebuild() {
+        let mut record = new_record(DocId::new_v4());
+        let old = |record: &LocalDocumentRecord| {
+            let mut value = serde_json::to_value(record).unwrap();
+            value.as_object_mut().unwrap().remove("complete");
+            deserialize_record(&value.to_string()).unwrap().complete
+        };
+        assert!(old(&record));
+        record.confirmed_seq = 3;
+        assert!(!old(&record));
+        let kept = deserialize_record(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert!(kept.complete);
+    }
+
+    #[test]
     fn stale_confirmation_cannot_roll_back_durable_state() {
         let doc_id = DocId::new_v4();
         let mut record = new_record(doc_id);
@@ -408,6 +427,7 @@ mod tests {
         .unwrap();
         let snapshot = SyncedDocumentSnapshot {
             version: SYNCED_DOCUMENT_SNAPSHOT_VERSION,
+            complete: true,
             document,
             text_snapshot: text.snapshot(),
         };

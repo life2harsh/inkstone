@@ -166,7 +166,7 @@ impl TextClientState {
     /// Takes block structure (blocks inserted, removed, moved or retyped)
     /// from `structure`, keeping the text this state owns for every block it
     /// already has. New blocks bring their initial text, which seeds their
-    /// text CRDT on first use.
+    /// text CRDT.
     ///
     /// Unlike re-hydrating, this never re-seeds text that edits still in
     /// flight are relative to, so typed text cannot be applied twice.
@@ -174,13 +174,25 @@ impl TextClientState {
         if structure.id != self.doc_id {
             return;
         }
-        merge_structure(&mut self.confirmed_document, structure);
-        merge_structure(&mut self.view_document, structure);
-        if let Some(prepared) = self.prepared_edit.as_mut() {
-            merge_structure(&mut prepared.document, structure);
-        }
-        if let Some(prepared) = self.prepared_merge.as_mut() {
-            merge_structure(&mut prepared.document, structure);
+        let mut views = vec![
+            (&mut self.confirmed_document, &mut self.confirmed_text),
+            (&mut self.view_document, &mut self.view_text),
+        ];
+        views.extend(
+            self.prepared_edit
+                .as_mut()
+                .map(|prepared| (&mut prepared.document, &mut prepared.text)),
+        );
+        views.extend(
+            self.prepared_merge
+                .as_mut()
+                .map(|prepared| (&mut prepared.document, &mut prepared.text)),
+        );
+        for (document, text) in views {
+            merge_structure(document, structure);
+            if let Err(error) = text.seed_targets(document) {
+                self.errors.push(error.to_string());
+            }
         }
     }
 
@@ -405,7 +417,8 @@ impl TextClientState {
         let text = match snapshot {
             Some(snapshot) => CollaborativeTextState::from_snapshot(self.replica_id, &snapshot),
             None => CollaborativeTextState::from_legacy(self.replica_id, &document),
-        };
+        }
+        .and_then(|mut text| text.seed_targets(&document).map(|()| text));
         let text = match text {
             Ok(text) => text,
             Err(error) => return self.fail(error),
@@ -986,5 +999,53 @@ mod tests {
         });
         assert!(state.document().title.contains('L'));
         assert!(state.document().title.contains('R'));
+    }
+
+    fn with_block(document: &InkstoneDocument, text: &str) -> (InkstoneDocument, BlockId) {
+        use inkstone_core::document::DocumentBlock;
+        let mut document = document.clone();
+        let id = BlockId::new_v4();
+        document.blocks.push(DocumentBlock::new(
+            id,
+            BlockContent::Markdown { text: text.into() },
+        ));
+        (document, id)
+    }
+
+    #[test]
+    fn anchor_in_a_never_edited_block_survives_restart() {
+        let mut first = state(107);
+        let snapshot = first.confirmed_snapshot();
+        let (document, block_id) = with_block(first.confirmed_document(), "momentum is conserved");
+        first.adopt_structure(&document);
+        let anchor = first
+            .relative_position(TextTarget::Markdown(block_id), 12, TextAssociation::After)
+            .unwrap();
+
+        let mut restarted =
+            TextClientState::new(document.clone(), TextReplicaId::new(108).unwrap()).unwrap();
+        restarted.transition(TextClientEvent::Hydrate {
+            document,
+            snapshot: Some(snapshot),
+            pending_updates: vec![],
+        });
+        assert_eq!(restarted.resolve_position_optimistic(&anchor).unwrap(), 12);
+    }
+
+    #[test]
+    fn anchor_from_another_device_resolves_in_an_adopted_block() {
+        let mut author = state(109);
+        let mut reader = TextClientState::new(
+            author.confirmed_document().clone(),
+            TextReplicaId::new(110).unwrap(),
+        )
+        .unwrap();
+        let (document, block_id) = with_block(author.confirmed_document(), "momentum is conserved");
+        author.adopt_structure(&document);
+        reader.adopt_structure(&document);
+        let anchor = author
+            .relative_position(TextTarget::Markdown(block_id), 12, TextAssociation::After)
+            .unwrap();
+        assert_eq!(reader.resolve_position_optimistic(&anchor).unwrap(), 12);
     }
 }

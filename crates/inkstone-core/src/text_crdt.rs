@@ -207,18 +207,21 @@ impl CollaborativeTextState {
             replica_id,
             docs: BTreeMap::new(),
         };
-        state.ensure_target(document, TextTarget::Title)?;
+        state.seed_targets(document)?;
+        Ok(state)
+    }
+
+    pub fn seed_targets(&mut self, document: &InkstoneDocument) -> Result<(), TextCrdtError> {
+        self.ensure_target(document, TextTarget::Title)?;
         for block in &document.blocks {
             let target = match block.content {
-                BlockContent::Markdown { .. } => Some(TextTarget::Markdown(block.id)),
-                BlockContent::Math { .. } => Some(TextTarget::Math(block.id)),
-                _ => None,
+                BlockContent::Markdown { .. } => TextTarget::Markdown(block.id),
+                BlockContent::Math { .. } => TextTarget::Math(block.id),
+                _ => continue,
             };
-            if let Some(target) = target {
-                state.ensure_target(document, target)?;
-            }
+            self.ensure_target(document, target)?;
         }
-        Ok(state)
+        Ok(())
     }
 
     pub fn local_edit(
@@ -453,6 +456,18 @@ impl CollaborativeTextState {
             .get_offset(&text_doc.doc.transact())
             .map(|offset| offset.index)
             .ok_or(TextCrdtError::RelativePositionUnavailable)
+    }
+
+    pub fn range(
+        &self,
+        document: &InkstoneDocument,
+        start: &RelativePosition,
+        end: &RelativePosition,
+    ) -> Option<(u32, u32)> {
+        target_text(document, start.target).ok()?;
+        let start = self.resolve_relative_position(start).ok()?;
+        let end = self.resolve_relative_position(end).ok()?;
+        (start < end).then_some((start, end))
     }
 
     fn ensure_target(

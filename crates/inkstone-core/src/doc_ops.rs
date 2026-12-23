@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::canvas::{CanvasItem, ItemPatch, apply_item_op};
 use crate::document::{
     AnchorTarget, BlockContent, Comment, DocumentBlock, INK_COLLABORATION_VERSION, InkAnchor,
-    InkCollaborationState, InkstoneDocument, PAGE_INK_LAYER_VERSION, PageInkLayer,
+    InkCollaborationState, InkstoneDocument, Mark, PAGE_INK_LAYER_VERSION, PageInkLayer,
 };
-use crate::ids::{BlockId, CommentId, DocId, InkGroupId, ItemId, UpdateId};
+use crate::ids::{BlockId, CommentId, DocId, InkGroupId, ItemId, MarkId, UpdateId};
 use crate::text_crdt::{CollaborativeTextUpdate, TextTarget};
 
 pub const DOCUMENT_UPDATE_VERSION: u32 = 1;
@@ -131,6 +131,12 @@ pub enum DocumentOp {
     #[serde(rename = "delete_comment")]
     DeleteComment { comment_id: CommentId },
 
+    #[serde(rename = "add_mark")]
+    AddMark { mark_id: MarkId, mark: Mark },
+
+    #[serde(rename = "remove_mark")]
+    RemoveMark { mark_id: MarkId },
+
     #[serde(rename = "put_items")]
     PutItems {
         items: std::collections::BTreeMap<ItemId, CanvasItem>,
@@ -162,6 +168,8 @@ impl DocumentOp {
             | DocumentOp::EditComment { .. }
             | DocumentOp::ResolveComment { .. }
             | DocumentOp::DeleteComment { .. }
+            | DocumentOp::AddMark { .. }
+            | DocumentOp::RemoveMark { .. }
             | DocumentOp::PutItems { .. }
             | DocumentOp::PatchItems { .. }
             | DocumentOp::DeleteItems { .. }
@@ -210,6 +218,9 @@ pub enum ApplyError {
 
     #[error("Stonepen collaboration update failed: {0}")]
     StonepenCollaboration(String),
+
+    #[error("invalid mark: {0}")]
+    InvalidMark(&'static str),
 
     #[error("document has no page ink layer")]
     InkLayerMissing,
@@ -332,7 +343,9 @@ pub fn apply_update(doc: &mut InkstoneDocument, update: DocumentUpdate) -> Resul
         op @ (DocumentOp::AddComment { .. }
         | DocumentOp::EditComment { .. }
         | DocumentOp::ResolveComment { .. }
-        | DocumentOp::DeleteComment { .. }) => {
+        | DocumentOp::DeleteComment { .. }
+        | DocumentOp::AddMark { .. }
+        | DocumentOp::RemoveMark { .. }) => {
             apply_comment(doc, op, update.applied_at_ms, true)?;
         }
         op @ (DocumentOp::PutItems { .. }
@@ -417,6 +430,31 @@ fn apply_comment(
             }
             doc.comments
                 .retain(|_, comment| comment.parent != Some(comment_id));
+            doc.marks.remove(&comment_id);
+        }
+        DocumentOp::AddMark { mark_id, mark } => {
+            if doc.marks.contains_key(&mark_id) {
+                return Err(ApplyError::InvalidMark("duplicate mark id"));
+            }
+            if mark.start.target != mark.end.target {
+                return Err(ApplyError::InvalidMark("start and end differ in target"));
+            }
+            if mark.color.is_empty() || mark.color.len() > 32 {
+                return Err(ApplyError::InvalidMark("invalid colour"));
+            }
+            let exists = match mark.start.target {
+                TextTarget::Title => true,
+                TextTarget::Markdown(id) | TextTarget::Math(id) => doc.get_block(id).is_some(),
+            };
+            if strict && !exists {
+                return Err(ApplyError::InvalidMark("text does not exist"));
+            }
+            doc.marks.insert(mark_id, mark);
+        }
+        DocumentOp::RemoveMark { mark_id } => {
+            if doc.marks.remove(&mark_id).is_none() && strict {
+                return Err(ApplyError::InvalidMark("mark not found"));
+            }
         }
         _ => unreachable!("not a comment op"),
     }
@@ -845,7 +883,9 @@ pub fn sequenced_replay(doc: &mut InkstoneDocument, update: DocumentUpdate) -> R
         op @ (DocumentOp::AddComment { .. }
         | DocumentOp::EditComment { .. }
         | DocumentOp::ResolveComment { .. }
-        | DocumentOp::DeleteComment { .. }) => {
+        | DocumentOp::DeleteComment { .. }
+        | DocumentOp::AddMark { .. }
+        | DocumentOp::RemoveMark { .. }) => {
             match apply_comment(doc, op, update.applied_at_ms, false) {
                 Ok(()) => ReplayOutcome::Applied,
                 Err(error) => ReplayOutcome::NoOp {
@@ -871,6 +911,8 @@ pub fn sequenced_replay(doc: &mut InkstoneDocument, update: DocumentUpdate) -> R
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncedDocumentSnapshot {
     pub version: u32,
+    #[serde(default)]
+    pub complete: bool,
     pub document: InkstoneDocument,
     pub text_snapshot: crate::text_crdt::CollaborativeTextSnapshot,
 }
@@ -900,9 +942,18 @@ pub fn replay_document(
     snapshot: Option<SyncedDocumentSnapshot>,
     updates: impl IntoIterator<Item = DocumentUpdate>,
 ) -> Result<InkstoneDocument, String> {
-    use crate::text_crdt::{CollaborativeTextState, TextReplicaId};
-    let replica = TextReplicaId::new(1).map_err(|error| error.to_string())?;
-    let (mut document, mut text) = match snapshot {
+    let replica = crate::text_crdt::TextReplicaId(1);
+    replay_document_with_text(doc_id, snapshot, updates, replica).map(|(document, _)| document)
+}
+
+pub fn replay_document_with_text(
+    doc_id: DocId,
+    snapshot: Option<SyncedDocumentSnapshot>,
+    updates: impl IntoIterator<Item = DocumentUpdate>,
+    replica: crate::text_crdt::TextReplicaId,
+) -> Result<(InkstoneDocument, crate::text_crdt::CollaborativeTextState), String> {
+    use crate::text_crdt::CollaborativeTextState;
+    let (mut document, text) = match snapshot {
         Some(snapshot) => {
             if snapshot.version != SYNCED_DOCUMENT_SNAPSHOT_VERSION
                 || snapshot.document.id != doc_id
@@ -918,7 +969,7 @@ pub fn replay_document(
             (document, text)
         }
     };
-    let text = text.as_mut().map_err(|error| error.to_string())?;
+    let mut text = text.map_err(|error| error.to_string())?;
     for update in updates {
         if update.doc_id != doc_id {
             return Err("update identity mismatch".into());
@@ -935,7 +986,7 @@ pub fn replay_document(
         preserve_collaborative_text(&mut next, &document);
         document = next;
     }
-    Ok(document)
+    Ok((document, text))
 }
 
 #[cfg(test)]
@@ -2517,5 +2568,126 @@ mod page_ink_tests {
         assert!(!json.contains("comments"));
         bare = serde_json::from_str(&json).unwrap();
         assert!(bare.comments.is_empty());
+    }
+
+    use crate::{MarkStyle, TextEdit};
+
+    fn marked_text(text: &CollaborativeTextState, doc: &InkstoneDocument, id: MarkId) -> String {
+        let mark = &doc.marks[&id];
+        let Some((start, end)) = text.range(doc, &mark.start, &mark.end) else {
+            return String::new();
+        };
+        let units: Vec<u16> = text
+            .text(mark.start.target)
+            .unwrap()
+            .encode_utf16()
+            .collect();
+        String::from_utf16(&units[start as usize..end as usize]).unwrap()
+    }
+
+    #[test]
+    fn marks_keep_their_words_converge_and_survive_deletion() {
+        let mut doc = InkstoneDocument::new(DocId::new_v4());
+        let block = markdown_block("momentum is conserved");
+        let target = TextTarget::Markdown(block.id);
+        doc.blocks.push(block);
+        let mut text =
+            CollaborativeTextState::from_legacy(TextReplicaId::new(2).unwrap(), &doc).unwrap();
+        let mut at = |offset, association| {
+            text.relative_position(&doc, target, offset, association)
+                .unwrap()
+        };
+        let mark = Mark {
+            start: at(12, TextAssociation::After),
+            end: at(21, TextAssociation::Before),
+            style: MarkStyle::Highlight,
+            color: "yellow".into(),
+            author_id: None,
+            author: Some("Claude, for harsh".into()),
+            created_at_ms: 1,
+        };
+        let id = MarkId::new_v4();
+        let add = DocumentOp::AddMark {
+            mark_id: id,
+            mark: mark.clone(),
+        };
+        let edit = |replica, start, end, replacement: &str| {
+            let mut doc = doc.clone();
+            let mut state =
+                CollaborativeTextState::from_legacy(TextReplicaId::new(replica).unwrap(), &doc)
+                    .unwrap();
+            state
+                .local_document_edit(
+                    &mut doc,
+                    UpdateId::new_v4(),
+                    2,
+                    target,
+                    TextEdit {
+                        start_utf16: start,
+                        end_utf16: end,
+                        replacement: replacement.into(),
+                    },
+                )
+                .unwrap()
+        };
+        let before = edit(3, 0, 0, "Total 😀 ");
+        let touching = edit(4, 21, 21, " always");
+        let marked = DocumentUpdate {
+            version: add.update_version(),
+            update_id: UpdateId::new_v4(),
+            doc_id: doc.id,
+            applied_at_ms: 3,
+            op: add,
+        };
+        let run = |updates: [&DocumentUpdate; 3]| {
+            replay_document_with_text(
+                doc.id,
+                Some(SyncedDocumentSnapshot {
+                    version: SYNCED_DOCUMENT_SNAPSHOT_VERSION,
+                    complete: true,
+                    document: doc.clone(),
+                    text_snapshot: CollaborativeTextState::from_legacy(TextReplicaId(1), &doc)
+                        .unwrap()
+                        .snapshot(),
+                }),
+                updates.map(Clone::clone),
+                TextReplicaId(5),
+            )
+            .unwrap()
+        };
+        let (first, first_text) = run([&marked, &before, &touching]);
+        let (second, second_text) = run([&touching, &before, &marked]);
+        assert_eq!(first.marks, second.marks);
+        assert_eq!(marked_text(&first_text, &first, id), "conserved");
+        assert_eq!(marked_text(&second_text, &second, id), "conserved");
+
+        let (mut document, mut state) = run([&marked, &before, &touching]);
+        let start = state.text(target).unwrap().encode_utf16().count() as u32;
+        state
+            .local_document_edit(
+                &mut document,
+                UpdateId::new_v4(),
+                4,
+                target,
+                TextEdit {
+                    start_utf16: 0,
+                    end_utf16: start,
+                    replacement: "gone".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(marked_text(&state, &document, id), "");
+        let loaded: InkstoneDocument =
+            serde_json::from_str(&serde_json::to_string(&document).unwrap()).unwrap();
+        assert_eq!(loaded.marks[&id], mark);
+        apply(&mut document, DocumentOp::RemoveMark { mark_id: id }).unwrap();
+        let json = serde_json::to_string(&document).unwrap();
+        assert!(!json.contains("\"marks\""));
+        assert!(
+            serde_json::from_str::<InkstoneDocument>(&json)
+                .unwrap()
+                .marks
+                .is_empty()
+        );
     }
 }

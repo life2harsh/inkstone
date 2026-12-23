@@ -110,14 +110,17 @@ async fn register_user(
         }
     }
 
+    let verified = invitation_hash.is_some() && crate::email::is_configured(&state.config);
     let inserted = sqlx::query(
-        "INSERT INTO users (id, email, password_hash, email_verified_at) VALUES ($1, $2, $3, NOW())",
+        "INSERT INTO users (id, email, password_hash, email_verified_at)
+         VALUES ($1, $2, $3, CASE WHEN $4 THEN NOW() END)",
     )
-        .bind(user_id)
-        .bind(&email)
-        .bind(password_hash)
-        .execute(&mut *tx)
-        .await;
+    .bind(user_id)
+    .bind(&email)
+    .bind(password_hash)
+    .bind(verified)
+    .execute(&mut *tx)
+    .await;
     if let Err(error) = inserted {
         if error
             .as_database_error()
@@ -165,6 +168,16 @@ async fn register_user(
     .await?;
     tx.commit().await?;
 
+    if !verified && crate::email::is_configured(&state.config) {
+        let (state, email) = (state.clone(), email.clone());
+        tokio::spawn(async move {
+            if let Err(error) =
+                send_account_token(&state, user_id, &email, "email_verification").await
+            {
+                tracing::error!(?error, "signup verification email failed");
+            }
+        });
+    }
     auth_response(&state, token, user_id, email, req.device_id)
 }
 
@@ -284,37 +297,32 @@ async fn login(
 ) -> AppResult<(HeaderMap, Json<AuthUserResponse>)> {
     auth::validate_password(&req.password)?;
     let email = auth::normalize_email(&req.email)?;
-    let client_key = auth::client_key(&headers, &email);
-    auth::record_rate_limit(&state, "login", &client_key, 10, 60).await?;
-    let row = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id, password_hash FROM users WHERE LOWER(email) = $1",
-    )
-    .bind(&email)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((user_id, password_hash)) = row else {
-        let _ = auth::hash_password(&state, req.password).await?;
-        return Err(AppError::Unauthorized("Invalid email or password".into()));
-    };
-    if !auth::verify_password(&state, req.password, password_hash).await? {
-        return Err(AppError::Unauthorized("Invalid email or password".into()));
-    }
-    auth::clear_rate_limit(&state, "login", &client_key).await;
+    let user_id = auth::check_login(&state, &headers, &email, req.password, req.device_id).await?;
 
+    start_session(&state, user_id, email, req.device_id, req.device_name).await
+}
+
+pub(crate) async fn start_session(
+    state: &AppState,
+    user_id: Uuid,
+    email: String,
+    device_id: Uuid,
+    device_name: Option<String>,
+) -> AppResult<(HeaderMap, Json<AuthUserResponse>)> {
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO devices (id, user_id, device_name) VALUES ($1, $2, $3)
          ON CONFLICT (id) DO UPDATE SET device_name = COALESCE(EXCLUDED.device_name, devices.device_name), last_seen_at = NOW()
          WHERE devices.user_id = EXCLUDED.user_id",
     )
-    .bind(req.device_id)
+    .bind(device_id)
     .bind(user_id)
-    .bind(req.device_name.as_deref())
+    .bind(device_name.as_deref())
     .execute(&mut *tx)
     .await?;
     let owned: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id = $1 AND user_id = $2)")
-            .bind(req.device_id)
+            .bind(device_id)
             .bind(user_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -330,13 +338,13 @@ async fn login(
     )
     .bind(token_hash)
     .bind(user_id)
-    .bind(req.device_id)
+    .bind(device_id)
     .bind(state.config.session_ttl_hours as i32)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
-    auth_response(&state, token, user_id, email, req.device_id)
+    auth_response(state, token, user_id, email, device_id)
 }
 
 async fn logout(
@@ -422,63 +430,73 @@ async fn request_account_token(
         .fetch_optional(&state.db)
         .await?;
     if let Some(user_id) = user_id {
-        let token = auth::new_secret();
-        let idempotency_key = Uuid::new_v4();
-        sqlx::query(
-            "DELETE FROM auth_tokens WHERE user_id = $1 AND purpose = $2 AND consumed_at IS NULL",
-        )
-        .bind(user_id)
-        .bind(purpose)
-        .execute(&state.db)
-        .await?;
-        sqlx::query(
-            "INSERT INTO auth_tokens
-               (token_hash, purpose, user_id, email, expires_at, delivery_idempotency_key)
-             VALUES ($1, $2, $3, $4, NOW() + INTERVAL '1 hour', $5)",
-        )
-        .bind(auth::hash_secret(token.as_bytes()))
-        .bind(purpose)
-        .bind(user_id)
-        .bind(&email)
-        .bind(idempotency_key)
-        .execute(&state.db)
-        .await?;
-        let (subject, fragment, explanation) = if purpose == "password_reset" {
-            (
-                "Reset your Inkstone account password",
-                "password-reset",
-                "After resetting, you'll need your recovery key to unlock your notes.",
-            )
-        } else {
-            (
-                "Verify your Inkstone email",
-                "verify-email",
-                "This verifies your account email.",
-            )
-        };
-        let link = format!(
-            "{}/#{fragment}={token}&email={}",
-            state.config.public_base_url.trim_end_matches('/'),
-            email
-                .replace('%', "%25")
-                .replace('&', "%26")
-                .replace('#', "%23")
-        );
-        if let Err(error) = crate::email::send(
-            &state.config,
-            &email,
-            subject,
-            &format!("{explanation}\n\n{link}\n\nThis single-use link expires in one hour."),
-            idempotency_key,
-        )
-        .await
-        {
-            tracing::error!(?error, purpose, "account email delivery failed");
-        }
+        send_account_token(&state, user_id, &email, purpose).await?;
     }
     Ok(Json(GenericMessageResponse {
         message: "If the account is eligible, a single-use email has been sent.".into(),
     }))
+}
+
+async fn send_account_token(
+    state: &AppState,
+    user_id: Uuid,
+    email: &str,
+    purpose: &'static str,
+) -> AppResult<()> {
+    let token = auth::new_secret();
+    let idempotency_key = Uuid::new_v4();
+    sqlx::query(
+        "DELETE FROM auth_tokens WHERE user_id = $1 AND purpose = $2 AND consumed_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(purpose)
+    .execute(&state.db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO auth_tokens
+               (token_hash, purpose, user_id, email, expires_at, delivery_idempotency_key)
+             VALUES ($1, $2, $3, $4, NOW() + INTERVAL '1 hour', $5)",
+    )
+    .bind(auth::hash_secret(token.as_bytes()))
+    .bind(purpose)
+    .bind(user_id)
+    .bind(email)
+    .bind(idempotency_key)
+    .execute(&state.db)
+    .await?;
+    let (subject, fragment, explanation) = if purpose == "password_reset" {
+        (
+            "Reset your Inkstone account password",
+            "password-reset",
+            "After resetting, you'll need your recovery key to unlock your notes.",
+        )
+    } else {
+        (
+            "Verify your Inkstone email",
+            "verify-email",
+            "This verifies your account email.",
+        )
+    };
+    let link = format!(
+        "{}/#{fragment}={token}&email={}",
+        state.config.public_base_url.trim_end_matches('/'),
+        email
+            .replace('%', "%25")
+            .replace('&', "%26")
+            .replace('#', "%23")
+    );
+    if let Err(error) = crate::email::send(
+        &state.config,
+        email,
+        subject,
+        &format!("{explanation}\n\n{link}\n\nThis single-use link expires in one hour."),
+        idempotency_key,
+    )
+    .await
+    {
+        tracing::error!(?error, purpose, "account email delivery failed");
+    }
+    Ok(())
 }
 
 async fn consume_email_verification(
@@ -535,6 +553,11 @@ async fn consume_password_reset(
             ));
         }
     }
+    let account_email_key: Option<String> =
+        sqlx::query_scalar("SELECT LOWER(email) FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&state.db)
+            .await?;
     let password_hash = auth::hash_password(&state, req.password).await?;
     let mut tx = state.db.begin().await?;
     let consumed: Option<Uuid> = sqlx::query_scalar(
@@ -557,12 +580,19 @@ async fn consume_password_reset(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM oauth_grants WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     let revoked: Vec<Vec<u8>> =
         sqlx::query_scalar("DELETE FROM auth_sessions WHERE user_id = $1 RETURNING token_hash")
             .bind(user_id)
             .fetch_all(&mut *tx)
             .await?;
     tx.commit().await?;
+    if let Some(email) = account_email_key {
+        auth::clear_rate_limit(&state, "login_account", &email).await;
+    }
     for hash in revoked {
         let _ = state.session_revocations.send(hash);
     }

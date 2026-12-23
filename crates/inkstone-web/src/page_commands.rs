@@ -119,10 +119,11 @@ impl Driver {
         if self.0.borrow().slash_dismissed == Some((block_id, start)) {
             return self.close_slash_menu();
         }
-        let commands = page_text::filter_commands(&query)
-            .into_iter()
-            .map(|command| command.id)
-            .collect::<Vec<_>>();
+        let commands =
+            page_text::filter_commands(&query, &crate::prefs::recent("inkstone-recent-blocks"))
+                .into_iter()
+                .map(|command| command.id)
+                .collect::<Vec<_>>();
         if commands.is_empty() {
             return self.close_slash_menu();
         }
@@ -295,6 +296,7 @@ impl Driver {
 
     /// Runs `command` for the open menu's `/query`.
     pub(crate) fn run_slash_command(&self, command: &str) {
+        crate::prefs::remember("inkstone-recent-blocks", command);
         let Some((block_id, start)) = self
             .0
             .borrow()

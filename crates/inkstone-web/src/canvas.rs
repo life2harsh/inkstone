@@ -1032,8 +1032,16 @@ impl CanvasView {
             }
         }
         let hit = item_id(&target).filter(|id| self.shadow.items.contains_key(id));
-        let tool = self.tool.clone();
-        let pan = self.board && (self.space || event.button() == 1);
+        let erasing = self.board && crate::page_touch::pen_erasing(event);
+        let tool = if erasing {
+            "eraser".to_string()
+        } else {
+            self.tool.clone()
+        };
+        let finger_pans = event.pointer_type() == "touch"
+            && (crate::page_driver::tool_draws(&tool) || tool == "eraser")
+            && !crate::page_touch::finger_draws(&tool);
+        let pan = self.board && (self.space || event.button() == 1 || finger_pans);
         self.gesture = if pan {
             Some(Gesture::Pan(screen.0, screen.1))
         } else if self.editable
@@ -1041,10 +1049,13 @@ impl CanvasView {
             && (crate::page_driver::tool_draws(&tool)
                 || matches!(tool.as_str(), "eraser" | "lasso"))
         {
-            let started = self
-                .ink
-                .as_mut()
-                .is_some_and(|(_, ink)| ink.handle.forward_pointer_down(event));
+            let started = self.ink.as_mut().is_some_and(|(_, ink)| {
+                if erasing {
+                    ink.handle
+                        .set_tool(crate::page_driver::engine_tool("eraser"));
+                }
+                ink.handle.forward_pointer_down(event)
+            });
             started.then(|| Gesture::Ink(event.pointer_id()))
         } else if self.editable && tool == "connector" {
             let from = hit.filter(|id| !self.shadow.items[id].is_line());
@@ -1379,6 +1390,8 @@ impl CanvasView {
                     } else {
                         ink.handle.forward_pointer_up(event);
                     }
+                    ink.handle
+                        .set_tool(crate::page_driver::engine_tool(&self.tool));
                     if let Ok(Some(update)) = ink.take_update() {
                         out.push(Effect::Ink(update));
                         self.undo.push(Step::Ink);

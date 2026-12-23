@@ -8,6 +8,7 @@ pub type DeviceId = Uuid;
 pub type WorkspaceId = Uuid;
 pub type AssetId = Uuid;
 pub type CommentId = Uuid;
+pub type MarkId = Uuid;
 pub type IdentityId = Uuid;
 pub type InvitationId = Uuid;
 pub type UpdateSeq = i64;

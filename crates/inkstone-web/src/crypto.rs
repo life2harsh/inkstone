@@ -57,6 +57,17 @@ pub fn derive_account_kek(passphrase: &str, user_id: Uuid) -> Result<[u8; 32], S
     Ok(key)
 }
 
+pub fn derive_passkey_kek(prf: &[u8], user_id: Uuid) -> Result<[u8; 32], String> {
+    let mut key = [0_u8; 32];
+    hkdf::Hkdf::<Sha256>::new(None, prf)
+        .expand(
+            format!("inkstone:v1:passkey-kek:{user_id}").as_bytes(),
+            &mut key,
+        )
+        .map_err(|_| "Failed to derive the passkey key".to_string())?;
+    Ok(key)
+}
+
 pub fn recovery_key_to_string(key: &[u8; 32]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
 }
@@ -169,6 +180,21 @@ mod tests {
         CollaborativeTextUpdate, DOCUMENT_UPDATE_V2_VERSION, DocId, DocumentOp, DocumentUpdate,
         TextTarget, UpdateId,
     };
+
+    #[test]
+    fn passkey_envelope_is_bound_to_prf_output_user_and_credential() {
+        let user = Uuid::from_u128(9);
+        let kek = derive_passkey_kek(&[1; 32], user).unwrap();
+        assert_ne!(kek, derive_passkey_kek(&[2; 32], user).unwrap());
+        assert_ne!(
+            kek,
+            derive_passkey_kek(&[1; 32], Uuid::from_u128(10)).unwrap()
+        );
+        let sealed = encrypt(&kek, &[5; 32], &passkey_vault_aad(user, "cred")).unwrap();
+        let open = |aad: &[u8]| decrypt(&kek, &sealed.ciphertext_b64, &sealed.nonce_b64, aad);
+        assert_eq!(open(&passkey_vault_aad(user, "cred")).unwrap(), [5; 32]);
+        assert!(open(&passkey_vault_aad(user, "other")).is_err());
+    }
 
     #[test]
     fn recovery_key_and_account_vault_roundtrip() {

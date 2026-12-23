@@ -9,8 +9,8 @@
 
 use inkstone_core::TextTarget;
 use inkstone_core::doc_ops::DocumentOp;
-use inkstone_core::document::{BlockContent, DocumentBlock};
-use inkstone_core::ids::{BlockId, DocId};
+use inkstone_core::document::{BlockContent, DocumentBlock, Mark};
+use inkstone_core::ids::{BlockId, DocId, MarkId};
 use std::collections::{HashMap, HashSet};
 
 use crate::Driver;
@@ -36,6 +36,7 @@ pub(crate) enum Step {
         after: Option<Vec<DocumentBlock>>,
     },
     Ink,
+    RemovedMarks(Vec<(MarkId, Mark)>),
 }
 
 #[derive(Default, Clone)]
@@ -108,6 +109,26 @@ pub(crate) struct Revert {
     pub caret: Option<(BlockId, u32)>,
     /// Blocks brought back under new ids: `(old, new)`.
     pub renamed: Vec<(BlockId, BlockId)>,
+}
+
+impl PageHistory {
+    fn forget(&mut self, block_id: BlockId, current: &[DocumentBlock]) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            stack.retain_mut(|step| {
+                let Step::Blocks { before, after } = step else {
+                    return true;
+                };
+                let after = after.get_or_insert_with(|| current.to_vec());
+                before.retain(|block| block.id != block_id);
+                after.retain(|block| block.id != block_id);
+                before.len() != after.len()
+                    || before
+                        .iter()
+                        .zip(after.iter())
+                        .any(|(a, b)| a.id != b.id || !same_content(&a.content, &b.content))
+            });
+        }
+    }
 }
 
 fn rename(steps: &mut [Step], renamed: &[(BlockId, BlockId)]) {
@@ -361,6 +382,27 @@ impl Driver {
 
     /// Called after an ink change the ink engine recorded.
     pub(crate) fn record_ink_step(&self) {
+        self.record_step(Step::Ink);
+    }
+
+    pub(crate) fn remove_marks(&self, ids: &[MarkId]) {
+        let removed = {
+            let inner = self.0.borrow();
+            let marks = &Driver::effective_document(&inner).marks;
+            ids.iter()
+                .filter_map(|id| Some((*id, marks.get(id)?.clone())))
+                .collect::<Vec<_>>()
+        };
+        if removed.is_empty() {
+            return;
+        }
+        self.record_step(Step::RemovedMarks(removed));
+        for mark_id in ids {
+            self.dispatch_page_op(DocumentOp::RemoveMark { mark_id: *mark_id });
+        }
+    }
+
+    fn record_step(&self, step: Step) {
         if self.0.borrow().page_history.replaying {
             return;
         }
@@ -373,10 +415,19 @@ impl Driver {
             {
                 *after = Some(blocks);
             }
-            history.undo.push(Step::Ink);
+            history.undo.push(step);
             history.redo.clear();
             history.last_kind = None;
         });
+    }
+
+    /// Removes a block nobody filled in, leaving no undo step behind.
+    pub(crate) fn drop_block(&self, block_id: BlockId) {
+        self.0.borrow_mut().page_history.replaying = true;
+        self.dispatch_page_op(DocumentOp::DeleteBlock { block_id });
+        self.0.borrow_mut().page_history.replaying = false;
+        let blocks = self.current_blocks();
+        self.with_history(|history| history.forget(block_id, &blocks));
     }
 
     pub(crate) fn undo_page(&self) -> bool {
@@ -425,7 +476,7 @@ impl Driver {
                     before,
                     after: Some(after.unwrap_or_else(|| current.clone())),
                 },
-                Step::Ink => Step::Ink,
+                step => step,
             })
         });
         let Some(step) = step else {
@@ -436,6 +487,19 @@ impl Driver {
             Step::Ink => {
                 self.page_ink_history(undo);
                 Step::Ink
+            }
+            Step::RemovedMarks(marks) => {
+                for (mark_id, mark) in &marks {
+                    self.dispatch_page_op(if undo {
+                        DocumentOp::AddMark {
+                            mark_id: *mark_id,
+                            mark: mark.clone(),
+                        }
+                    } else {
+                        DocumentOp::RemoveMark { mark_id: *mark_id }
+                    });
+                }
+                Step::RemovedMarks(marks)
             }
             Step::Blocks { before, after } => {
                 let after = after.unwrap_or_default();
@@ -528,6 +592,27 @@ mod tests {
         let after = vec![markdown(1, "Hello"), markdown(2, "")];
         let plan = plan_revert(&after, &before, &after, &mut fresh());
         assert_eq!(plan.caret, Some((before[0].id, 5)));
+    }
+
+    #[test]
+    fn forgetting_an_empty_block_drops_the_step_that_only_made_it() {
+        let typed = Step::Blocks {
+            before: vec![markdown(1, "Hell")],
+            after: Some(vec![markdown(1, "Hello")]),
+        };
+        let split = Step::Blocks {
+            before: vec![markdown(1, "Hello")],
+            after: None,
+        };
+        let mut history = PageHistory {
+            undo: vec![typed, split],
+            ..Default::default()
+        };
+        history.forget(
+            BlockId(uuid::Uuid::from_u128(2)),
+            &[markdown(1, "Hello"), markdown(2, "")],
+        );
+        assert_eq!(history.undo.len(), 1);
     }
 
     #[test]
