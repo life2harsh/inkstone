@@ -50,6 +50,84 @@ fn smooth(points: &[(f64, f64)]) -> String {
     path + &format!("L{:.1} {:.1}", last.0, last.1)
 }
 
+fn outline(lines: &[TextLine]) -> Option<Vec<(f64, f64)>> {
+    let h = lines.first()?.h;
+    let mut rows = lines
+        .iter()
+        .map(|line| (line.x - h * 0.3, line.x + line.w + h * 0.3))
+        .collect::<Vec<_>>();
+    for i in 1..rows.len() {
+        let (above, below) = (rows[i - 1], rows[i]);
+        if above.1.min(below.1) - above.0.max(below.0) < h {
+            return None;
+        }
+        if (above.0 - below.0).abs() < h {
+            rows[i].0 = above.0.min(below.0);
+            rows[i - 1].0 = rows[i].0;
+        }
+        if (above.1 - below.1).abs() < h {
+            rows[i].1 = above.1.max(below.1);
+            rows[i - 1].1 = rows[i].1;
+        }
+    }
+    let last = lines.last()?;
+    let mut edges = vec![lines[0].y - h * 0.15];
+    edges.extend(
+        lines
+            .windows(2)
+            .map(|pair| (pair[0].y + pair[0].h + pair[1].y) / 2.0),
+    );
+    edges.push(last.y + last.h + h * 0.15);
+    let mut corners = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        corners.extend([(row.1, edges[i]), (row.1, edges[i + 1])]);
+    }
+    for (i, row) in rows.iter().enumerate().rev() {
+        corners.extend([(row.0, edges[i + 1]), (row.0, edges[i])]);
+    }
+    corners.dedup();
+    Some(corners)
+}
+
+fn encircle(lines: &[TextLine], wobble: &mut Wobble) -> Option<(String, f64)> {
+    let corners = outline(lines)?;
+    let h = lines[0].h;
+    let (left, right) = (corners[corners.len() - 1], corners[0]);
+    let along = |t: f64| (left.0 + (right.0 - left.0) * t, left.1);
+    let mut route = vec![along(0.3)];
+    route.extend(corners);
+    route.push(along(0.45));
+    let mut points = vec![route[0]];
+    for (i, pair) in route.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        let length = (b.0 - a.0).hypot(b.1 - a.1).max(0.1);
+        let cut = (h * 0.4).min(length / 2.0) / length;
+        let from = if i == 0 { 0.0 } else { cut };
+        let to = if i + 2 == route.len() { 1.0 } else { 1.0 - cut };
+        let steps = (length / 80.0).ceil() as usize;
+        points.extend((0..=steps).map(|step| {
+            let t = from + (to - from) * step as f64 / steps as f64;
+            (
+                a.0 + (b.0 - a.0) * t + wobble.next(0.8),
+                a.1 + (b.1 - a.1) * t + wobble.next(0.8),
+            )
+        }));
+    }
+    Some((smooth(&points), 2.2))
+}
+
+fn strokes(style: MarkStyle, lines: Vec<TextLine>, wobble: &mut Wobble) -> Vec<(String, f64)> {
+    if style == MarkStyle::Circle && lines.len() > 1 {
+        if let Some(path) = encircle(&lines, wobble) {
+            return vec![path];
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| stroke(style, line, wobble))
+        .collect()
+}
+
 fn stroke(style: MarkStyle, line: TextLine, wobble: &mut Wobble) -> (String, f64) {
     let TextLine { x, y, w, h } = line;
     if style == MarkStyle::Circle {
@@ -89,6 +167,10 @@ pub(crate) fn draw(
     text: Option<&TextClientState>,
     editing: Option<BlockId>,
 ) -> Vec<Drawn> {
+    let source = editing
+        .filter(|_| !doc.marks.is_empty())
+        .and_then(|block| Some((block, page.source_text(block)?)));
+    let editing = source.as_ref().map(|(block, source)| (*block, source));
     let mut drawn = doc
         .marks
         .iter()
@@ -102,10 +184,7 @@ pub(crate) fn draw(
                 author: mark.author.clone().unwrap_or_default(),
                 quote,
                 created_at_ms: mark.created_at_ms,
-                paths: lines
-                    .into_iter()
-                    .map(|line| stroke(mark.style, line, &mut wobble))
-                    .collect(),
+                paths: strokes(mark.style, lines, &mut wobble),
             })
         })
         .collect::<Vec<_>>();
@@ -221,4 +300,36 @@ pub(crate) fn list(marks: Signal<Vec<Drawn>>, can_edit: Signal<bool>) -> impl In
 
 pub(crate) fn drawn(ui: Ui) -> Signal<Vec<Drawn>> {
     Memo::new(move |_| ui.comments.with(|pins| pins.marks.clone())).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(x: f64, y: f64, w: f64) -> TextLine {
+        TextLine { x, y, w, h: 20.0 }
+    }
+
+    #[test]
+    fn a_circle_over_wrapped_lines_is_one_loop() {
+        let lines = vec![
+            line(200.0, 0.0, 150.0),
+            line(0.0, 30.0, 345.0),
+            line(0.0, 60.0, 60.0),
+        ];
+        let corners = outline(&lines).unwrap();
+        let steps = corners
+            .iter()
+            .filter(|c| c.1 == 25.0 || c.1 == 55.0)
+            .count();
+        assert_eq!(steps, 6);
+        assert_eq!(strokes(MarkStyle::Circle, lines, &mut Wobble(1)).len(), 1);
+    }
+
+    #[test]
+    fn a_circle_whose_lines_do_not_meet_stays_in_parts() {
+        let lines = vec![line(300.0, 0.0, 50.0), line(0.0, 30.0, 60.0)];
+        assert!(outline(&lines).is_none());
+        assert_eq!(strokes(MarkStyle::Circle, lines, &mut Wobble(1)).len(), 2);
+    }
 }

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::page_editing::{SourceText, client_rects};
 use inkstone_client::page_ink::{self, PlacedGroup, RecentGroup, Rect, SourceSpan};
 use inkstone_client::text_sync::TextClientState;
 use inkstone_core::document::{InkstoneDocument, Mark};
@@ -607,11 +608,21 @@ impl PageSurface {
         self.update_view();
     }
 
+    pub fn source_text(&self, block_id: BlockId) -> Option<SourceText> {
+        let source = dom_document()?
+            .query_selector(&format!(
+                ".page-surface {} .page-source",
+                block_selector(block_id)
+            ))
+            .ok()??;
+        SourceText::of(&source.dyn_into().ok()?)
+    }
+
     pub fn mark_lines(
         &self,
         doc: &InkstoneDocument,
         text: &TextClientState,
-        editing: Option<BlockId>,
+        editing: Option<(BlockId, &SourceText)>,
         mark: &Mark,
     ) -> Option<(String, Vec<TextLine>)> {
         let TextTarget::Markdown(block_id) = mark.start.target else {
@@ -619,30 +630,34 @@ impl PageSurface {
         };
         let start = text.resolve_position_optimistic(&mark.start).ok()?;
         let end = text.resolve_position_optimistic(&mark.end).ok()?;
-        let source = markdown_text(doc, block_id)?;
-        if start >= end || editing == Some(block_id) {
+        if start >= end {
             return None;
         }
         let document = dom_document()?;
         let surface = document.query_selector(".page-surface").ok()??;
         let page = surface.get_bounding_client_rect();
-        let block = surface.query_selector(&block_selector(block_id)).ok()??;
-        let elements = sourcepos_elements(&block);
-        let (first, from) = rendered_position(&elements, source, start)?;
-        let (last, to) = rendered_position(&elements, source, end - 1)?;
-        let (from_node, from_at, _) = text_position(&first, from)?;
-        let (to_node, to_at, length) = text_position(&last, to)?;
-        let range = document.create_range().ok()?;
-        range.set_start(&from_node, from_at).ok()?;
-        range.set_end(&to_node, (to_at + 1).min(length)).ok()?;
-        let rects = range.get_client_rects()?;
+        let (quote, rects) = match editing.filter(|(open, _)| *open == block_id) {
+            Some((_, source)) => source.rects(start, end)?,
+            None => {
+                let source = markdown_text(doc, block_id)?;
+                let block = surface.query_selector(&block_selector(block_id)).ok()??;
+                let elements = sourcepos_elements(&block);
+                let (first, from) = rendered_position(&elements, source, start)?;
+                let (last, to) = rendered_position(&elements, source, end - 1)?;
+                let (from_node, from_at, _) = text_position(&first, from)?;
+                let (to_node, to_at, length) = text_position(&last, to)?;
+                let range = document.create_range().ok()?;
+                range.set_start(&from_node, from_at).ok()?;
+                range.set_end(&to_node, (to_at + 1).min(length)).ok()?;
+                (String::from(range.to_string()), client_rects(&range)?)
+            }
+        };
         let mut lines: Vec<TextLine> = Vec::new();
-        for rect in (0..rects.length()).filter_map(|index| rects.get(index)) {
-            if rect.width() < 1.0 {
+        for [left, top, w, h] in rects {
+            if w < 1.0 {
                 continue;
             }
-            let (x, y) = (rect.left() - page.left(), rect.top() - page.top());
-            let (w, h) = (rect.width(), rect.height());
+            let (x, y) = (left - page.left(), top - page.top());
             match lines
                 .last_mut()
                 .filter(|line| (line.y + line.h / 2.0 - y - h / 2.0).abs() < line.h.min(h) / 2.0)
@@ -656,7 +671,6 @@ impl PageSurface {
                 None => lines.push(TextLine { x, y, w, h }),
             }
         }
-        let quote = String::from(range.to_string());
         (!lines.is_empty()).then_some((quote, lines))
     }
 
@@ -765,17 +779,18 @@ impl PageSurface {
             let cached = group
                 .and_then(|group| self.block_offsets.get(&group))
                 .filter(|(cached_block, _, _)| *cached_block == block_id)
-                .map(|(_, dx, dy)| (block_origin.0 + dx, block_origin.1 + dy))
-                .unwrap_or(block_origin);
-            // The ink follows its line as text above it grows or shrinks.
-            let line = block
-                .query_selector(".page-source")
-                .ok()
-                .flatten()
-                .and_then(|source| source.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+                .map(|(_, dx, dy)| (block_origin.0 + dx, block_origin.1 + dy));
+            let word = self
+                .source_text(block_id)
                 .zip(text.and_then(|text| text.resolve_position_optimistic(position).ok()))
-                .and_then(|(source, offset)| crate::page_editing::caret_metrics(&source, offset))
-                .map(|metrics| (metrics.line_top - block.get_bounding_client_rect().top()) as f32);
+                .and_then(|(source, offset)| source.at(offset));
+            let Some(cached) = cached else {
+                return Some(word.map_or(block_origin, |(x, y)| {
+                    ((x - origin.0) as f32, (y - origin.1) as f32)
+                }));
+            };
+            // The ink follows its line as text above it grows or shrinks.
+            let line = word.map(|(_, y)| (y - block.get_bounding_client_rect().top()) as f32);
             let shift = match (group, line) {
                 (Some(group), Some(line)) => {
                     let start = self

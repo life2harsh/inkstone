@@ -126,16 +126,17 @@ pub(crate) struct CaretMetrics {
     pub line_bottom: f64,
 }
 
-/// Measures the caret with an off-screen copy of the textarea, since
-/// textareas do not expose where their lines wrap.
-pub(crate) fn caret_metrics(
+fn mirror_of(
     textarea: &web_sys::HtmlTextAreaElement,
-    caret: u32,
-) -> Option<CaretMetrics> {
+) -> Option<(web_sys::HtmlElement, web_sys::CssStyleDeclaration)> {
     let window = web_sys::window()?;
-    let document = window.document()?;
     let style = window.get_computed_style(textarea).ok()??;
-    let mirror: web_sys::HtmlElement = document.create_element("div").ok()?.dyn_into().ok()?;
+    let mirror: web_sys::HtmlElement = window
+        .document()?
+        .create_element("div")
+        .ok()?
+        .dyn_into()
+        .ok()?;
     let mirror_style = mirror.style();
     for property in [
         "font-family",
@@ -176,7 +177,98 @@ pub(crate) fn caret_metrics(
         let _ = mirror_style.set_property(property, value);
     }
     let _ = mirror_style.set_property("width", &format!("{}px", textarea.offset_width()));
+    Some((mirror, style))
+}
 
+pub(crate) struct SourceText {
+    mirror: web_sys::HtmlElement,
+    text: web_sys::Node,
+    length: u32,
+    origin: (f64, f64),
+    scale: f64,
+}
+
+impl SourceText {
+    pub(crate) fn of(textarea: &web_sys::HtmlTextAreaElement) -> Option<Self> {
+        let document = web_sys::window()?.document()?;
+        let (mirror, _) = mirror_of(textarea)?;
+        let value = textarea.value();
+        let text: web_sys::Node = document.create_text_node(&value).into();
+        mirror.append_child(&text).ok()?;
+        document.body()?.append_child(&mirror).ok()?;
+        let (from, to) = (
+            mirror.get_bounding_client_rect(),
+            textarea.get_bounding_client_rect(),
+        );
+        let scale = to.width() / from.width().max(1.0);
+        Some(Self {
+            length: value.encode_utf16().count() as u32,
+            origin: (
+                to.left() - from.left() * scale,
+                to.top() - from.top() * scale,
+            ),
+            mirror,
+            text,
+            scale,
+        })
+    }
+
+    pub(crate) fn rects(&self, start: u32, end: u32) -> Option<(String, Vec<[f64; 4]>)> {
+        let range = web_sys::window()?.document()?.create_range().ok()?;
+        range.set_start(&self.text, start.min(self.length)).ok()?;
+        range.set_end(&self.text, end.min(self.length)).ok()?;
+        let rects = client_rects(&range)?
+            .into_iter()
+            .map(|[x, y, w, h]| {
+                [
+                    self.origin.0 + x * self.scale,
+                    self.origin.1 + y * self.scale,
+                    w * self.scale,
+                    h * self.scale,
+                ]
+            })
+            .collect();
+        Some((String::from(range.to_string()), rects))
+    }
+
+    pub(crate) fn at(&self, offset: u32) -> Option<(f64, f64)> {
+        let before = offset.saturating_sub(1);
+        self.rects(offset, offset + 1)?
+            .1
+            .into_iter()
+            .find(|[_, _, w, _]| *w > 0.0)
+            .map(|[x, y, _, _]| (x, y))
+            .or_else(|| {
+                let [x, y, w, _] = *self.rects(before, offset)?.1.last()?;
+                Some((x + w, y))
+            })
+    }
+}
+
+impl Drop for SourceText {
+    fn drop(&mut self) {
+        self.mirror.remove();
+    }
+}
+
+pub(crate) fn client_rects(range: &web_sys::Range) -> Option<Vec<[f64; 4]>> {
+    let rects = range.get_client_rects()?;
+    Some(
+        (0..rects.length())
+            .filter_map(|index| rects.get(index))
+            .map(|rect| [rect.left(), rect.top(), rect.width(), rect.height()])
+            .collect(),
+    )
+}
+
+/// Measures the caret with an off-screen copy of the textarea, since
+/// textareas do not expose where their lines wrap.
+pub(crate) fn caret_metrics(
+    textarea: &web_sys::HtmlTextAreaElement,
+    caret: u32,
+) -> Option<CaretMetrics> {
+    let document = web_sys::window()?.document()?;
+    let (mirror, style) = mirror_of(textarea)?;
     let value = textarea.value();
     let split = page_text::byte_of_utf16(&value, caret);
     mirror

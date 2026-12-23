@@ -516,8 +516,7 @@ impl Driver {
         let Ok(Some(live)) = document.query_selector(".page-surface[data-page-surface]") else {
             return;
         };
-        let holder = element(document, "div", "");
-        {
+        let (view_doc, editable, holder) = {
             let inner = self.0.borrow();
             let view_doc = Driver::effective_document(&inner);
             let editable = crate::can_edit_workspace(&inner)
@@ -525,19 +524,23 @@ impl Driver {
                 && crate::document_ready(&inner);
             let editing = editing_block(&inner, &view_doc, editable);
             let signature = page_signature(&view_doc, editing, editable, inner.ink_mode);
-            if PAGE_SIGNATURE.with(|cell| cell.get()) == Some(signature) {
-                return;
-            }
-            let path = inner.selected_path.clone().unwrap_or_default();
-            self.render_page_surface(document, &holder, &inner, &view_doc, &path, editable);
-        }
-        let Ok(Some(fresh)) = holder.query_selector(".page-surface") else {
-            return;
+            let changed = PAGE_SIGNATURE.with(|cell| cell.get()) != Some(signature);
+            let holder = changed.then(|| {
+                let holder = element(document, "div", "");
+                let path = inner.selected_path.clone().unwrap_or_default();
+                self.render_page_surface(document, &holder, &inner, &view_doc, &path, editable);
+                holder
+            });
+            (view_doc, editable, holder)
         };
-        live.set_class_name(&fresh.class_name());
-        crate::page_morph::morph(&live, &fresh, Some(active));
-        self.hydrate_markdown_assets(document);
-        self.layout_page();
+        if let Some(fresh) =
+            holder.and_then(|holder| holder.query_selector(".page-surface").ok().flatten())
+        {
+            live.set_class_name(&fresh.class_name());
+            crate::page_morph::morph(&live, &fresh, Some(active));
+            self.hydrate_markdown_assets(document);
+        }
+        self.sync_page_surface(&view_doc, editable);
     }
 
     fn source_textarea(

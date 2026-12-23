@@ -287,6 +287,67 @@ test.describe('Live mode and accounts', () => {
     await laptop.context().close();
   });
 
+  test('comments and ink from another device appear beside their words while text is being typed', async ({ browser }, testInfo) => {
+    test.skip(testInfo.project.name !== 'chromium-desktop', 'one browser pair is enough');
+    test.setTimeout(120_000);
+    const typist = await (await browser.newContext()).newPage();
+    const reviewer = await (await browser.newContext()).newPage();
+    const path = `Typing ${Date.now().toString(36)}.md`;
+
+    await signIn(typist, ownerEmail, ownerPassword);
+    await staysUnlocked(typist);
+    await ensureSidebar(typist);
+    await typist.locator('.explorer-new-btn').click();
+    await typist.locator('.explorer-create-input').fill(path);
+    await typist.locator('.explorer-create-input').press('Enter');
+    await expect(typist.locator('.document-title-input')).toBeFocused({ timeout: 15_000 });
+    await typist.locator('.page-tail').click();
+    await typist.keyboard.insertText('Every value has one owner. '.repeat(8));
+    await expect(typist.locator('.sync-status')).toHaveText('Synced', { timeout: 15_000 });
+    await expect(typist.locator('.page-source')).toBeFocused();
+
+    await signIn(reviewer, ownerEmail, ownerPassword);
+    await staysUnlocked(reviewer);
+    await ensureSidebar(reviewer);
+    await openFile(reviewer, path);
+    const text = reviewer.locator('.page-rendered p').first();
+    await expect(text).toContainText('one owner', { timeout: 15_000 });
+    const box = await text.boundingBox();
+    await reviewer.locator('.ink-dock [data-page-ink="tool"][data-tool="comment"]').click();
+    await reviewer.mouse.click(box.x + 200, box.y + box.height - 10);
+    await expect(reviewer.locator('.comment-card .comment-input')).toBeFocused();
+    await reviewer.keyboard.type('Really?');
+    await reviewer.locator('.comment-card .comment-btn.primary').click();
+
+    const pin = page => page.locator('.comment-pin:not(.draft)');
+    await expect(pin(typist)).toHaveCount(1, { timeout: 15_000 });
+    await expect(typist.locator('.page-source')).toBeFocused();
+    const near = async () => {
+      const [mine, theirs] = await Promise.all([pin(typist).boundingBox(), pin(reviewer).boundingBox()]);
+      expect(Math.abs(mine.x - theirs.x)).toBeLessThan(6);
+      expect(Math.abs(mine.y - theirs.y)).toBeLessThan(6);
+    };
+    await expect(near).toPass({ timeout: 10_000 });
+
+    const painted = page => page.locator('.page-ink-canvas, canvas').evaluateAll(all => all.reduce((sum, canvas) => {
+      const context = canvas.width && canvas.height ? canvas.getContext('2d') : null;
+      if (!context) return sum;
+      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      for (let i = 3; i < data.length; i += 4) sum += data[i] > 0 ? 1 : 0;
+      return sum;
+    }, 0));
+    const before = await painted(typist);
+    await reviewer.locator('.ink-dock [data-page-ink="tool"][data-tool="pen"]').click();
+    await reviewer.mouse.move(box.x + 60, box.y + box.height + 60);
+    await reviewer.mouse.down();
+    await reviewer.mouse.move(box.x + 260, box.y + box.height + 90, { steps: 12 });
+    await reviewer.mouse.up();
+    await expect.poll(() => painted(typist), { timeout: 15_000 }).toBeGreaterThan(before + 100);
+    await expect(typist.locator('.page-source')).toBeFocused();
+    await typist.context().close();
+    await reviewer.context().close();
+  });
+
   test('fast typing and ink drawn on a laptop and a phone at once all survive', async ({ browser }, testInfo) => {
     test.skip(testInfo.project.name !== 'chromium-desktop', 'one browser pair is enough');
     test.setTimeout(180_000);
